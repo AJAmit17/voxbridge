@@ -9,7 +9,7 @@
 //   - a transcription of `round-trip.wav` returns the text last spoken (whisper-tiny verbatim,
 //     whisper-large-v3-turbo without its last word), so a round trip has something to compare.
 //
-// POST /__reset restores the starting state. Run: node e2e/fake-voxbridge.ts [port]
+// POST /__reset restores the starting state; GET /__requests counts the API requests since. Run: node e2e/fake-voxbridge.ts [port]
 
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
 
@@ -98,12 +98,14 @@ interface State {
   /** 503s each model still has to give before it is "loaded". */
   starting: Map<string, number>;
   lastSpoken: string;
+  /** API requests received, so tests can tell that a refused request never arrived. */
+  requests: number;
 }
 
 let state: State = fresh();
 
 function fresh(): State {
-  return { loaded: new Set(["whisper-tiny"]), starting: new Map([["whisper-large-v3-turbo", 2]]), lastSpoken: "" };
+  return { loaded: new Set(["whisper-tiny"]), starting: new Map([["whisper-large-v3-turbo", 2]]), lastSpoken: "", requests: 0 };
 }
 
 function json(res: ServerResponse, status: number, body: unknown, headers: Record<string, string> = {}) {
@@ -239,6 +241,7 @@ async function speak(req: IncomingMessage, res: ServerResponse) {
 const server = createServer((req, res) => {
   const url = new URL(req.url ?? "/", "http://fake");
   const route = `${req.method} ${url.pathname}`;
+  if (!url.pathname.startsWith("/__")) state.requests++;
   const handle = async () => {
     switch (route) {
       case "GET /health":
@@ -254,6 +257,8 @@ const server = createServer((req, res) => {
         return transcribe(req, res);
       case "POST /v1/audio/speech":
         return speak(req, res);
+      case "GET /__requests":
+        return json(res, 200, { requests: state.requests });
       case "POST /__reset":
         state = fresh();
         return json(res, 200, { ok: true });

@@ -15,7 +15,7 @@ const jfk = path.resolve(import.meta.dirname, "..", "python", "tests", "fixtures
 
 export default defineConfig({
   testDir: "e2e",
-  testMatch: real ? "real.spec.ts" : "lab.spec.ts",
+  testMatch: real ? "real.spec.ts" : ["lab.spec.ts", "guard.spec.ts"],
   timeout: real ? 600_000 : 30_000,
   expect: { timeout: real ? 300_000 : 10_000 },
   fullyParallel: false,
