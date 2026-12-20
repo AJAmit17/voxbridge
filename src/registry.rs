@@ -200,6 +200,14 @@ impl Manifest {
             );
         }
         ensure!(!self.tasks.is_empty(), "field `tasks`: empty");
+        // A speech request's `voice` starting so names a stored voice; a model's own could never
+        // be reached.
+        for voice in &self.voices {
+            ensure!(
+                !voice.to_ascii_lowercase().starts_with("voice_"),
+                "field `voices`: `{voice}` starts with `voice_`, which names a stored voice"
+            );
+        }
         ensure!(
             (8_000..=192_000).contains(&self.sample_rate),
             "field `sample_rate`: expected 8000 to 192000 samples a second, got {}",
@@ -554,6 +562,17 @@ mod tests {
         assert_eq!(parler.capabilities["instructions"], Mark::Native);
         assert_eq!(parler.requires[0].name, "description_tokenizer");
         assert!(!parler.capabilities.contains_key("voice_cloning"));
+    }
+
+    #[test]
+    fn rejects_a_voice_named_like_a_stored_one() {
+        for name in ["voice_1", "Voice_Asha", "VOICE_x"] {
+            let text = WORKER.replace("[\"Ahana\"]", &format!("[\"Ahana\", \"{name}\"]"));
+            let err = Manifest::parse(&text).unwrap_err().to_string();
+            assert!(err.contains("`voices`"), "{name}: {err}");
+        }
+        let text = WORKER.replace("[\"Ahana\"]", "[\"Ahana\", \"voicey\"]");
+        assert!(Manifest::parse(&text).is_ok());
     }
 
     #[test]
