@@ -1,4 +1,5 @@
-//! Turn an uploaded audio file into the 16 kHz mono samples the models take.
+//! Turn an uploaded audio file into the 16 kHz mono samples the models take, and frame
+//! generated speech as WAV.
 
 use std::fmt;
 use std::io::{self, Cursor, ErrorKind, Read, Write};
@@ -104,6 +105,34 @@ fn ffmpeg_command() -> Command {
         .arg(INPUT_SAMPLE_RATE.to_string())
         .arg("pipe:1");
     command
+}
+
+/// A WAV header for 16-bit mono PCM of unknown length, sent before audio that is still being
+/// generated. Both sizes are the maximum, as streaming WAV writers do; readers take the data
+/// up to the end of the stream.
+pub fn streaming_wav_header(sample_rate: u32) -> [u8; 44] {
+    let mut header = [0_u8; 44];
+    let fields: [&[u8]; 13] = [
+        b"RIFF",
+        &u32::MAX.to_le_bytes(),
+        b"WAVE",
+        b"fmt ",
+        &16_u32.to_le_bytes(),
+        &1_u16.to_le_bytes(), // PCM
+        &1_u16.to_le_bytes(), // channels
+        &sample_rate.to_le_bytes(),
+        &(sample_rate * 2).to_le_bytes(), // bytes per second
+        &2_u16.to_le_bytes(),             // bytes per frame
+        &16_u16.to_le_bytes(),            // bits per sample
+        b"data",
+        &u32::MAX.to_le_bytes(),
+    ];
+    let mut at = 0;
+    for field in fields {
+        header[at..at + field.len()].copy_from_slice(field);
+        at += field.len();
+    }
+    header
 }
 
 /// How a decoder process ended.
@@ -279,6 +308,24 @@ mod tests {
         );
         let samples = decode(&file, &not_cancelled()).unwrap();
         // One second of audio, give or take the resampler's edge.
+        assert!(
+            (15_900..=16_100).contains(&samples.len()),
+            "{}",
+            samples.len()
+        );
+        assert!((rms(&samples) - 0.354).abs() < 0.02, "{}", rms(&samples));
+    }
+
+    /// What the speech endpoint sends must decode, here through ffmpeg as any upload would.
+    #[test]
+    fn a_streamed_wav_decodes_to_its_full_length() {
+        let mut file = streaming_wav_header(24_000).to_vec();
+        for i in 0..24_000 {
+            let t = i as f32 / 24_000.0;
+            let s = ((2.0 * std::f32::consts::PI * 440.0 * t).sin() * 0.5 * 32767.0) as i16;
+            file.extend(s.to_le_bytes());
+        }
+        let samples = decode(&file, &not_cancelled()).unwrap();
         assert!(
             (15_900..=16_100).contains(&samples.len()),
             "{}",

@@ -16,3 +16,9 @@ Licenses of the other Rust crates are recorded in each crate's metadata; `cargo 
 ## Models
 
 VoxBridge downloads model weights from their publishers at run time and does not redistribute them. Each model's code license and weight license are recorded in its manifest. Components bundled inside a model that carry their own terms are listed here as models are added.
+
+### Maya 2 Native (`maya2-native`)
+
+Maya 2 Native by Maya Research, Apache-2.0 (code and weights). To speak, it decodes audio with Kyutai's Mimi codec:
+
+- **Mimi codec weights** — CC-BY-4.0, by Kyutai (https://huggingface.co/kyutai/mimi). The worker loads the file `tokenizer-e351c8d8-checkpoint125.safetensors` from `kyutai/moshiko-pytorch-bf16` at revision `2bfc9ae6e89079a5cc7ed2a68436010d91a3d289`, unmodified. License: https://creativecommons.org/licenses/by/4.0/

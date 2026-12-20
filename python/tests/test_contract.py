@@ -2,16 +2,20 @@
 
 Starts the built `voxbridge serve` on a free loopback port and talks to it with only
 `base_url` changed. Speech-to-text models to exercise come from `VOXBRIDGE_STT_MODELS`
-(comma-separated, default `whisper-tiny`); cargo features for the build from
-`VOXBRIDGE_FEATURES`, for example `metal`.
+(comma-separated, default `whisper-tiny`); text-to-speech models from `VOXBRIDGE_TTS_MODELS`
+(comma-separated, default none: each starts a worker and loads the model); cargo features for
+the build from `VOXBRIDGE_FEATURES`, for example `metal`.
 
 Fixture `fixtures/jfk.wav`: John F. Kennedy's 1961 inaugural address (public domain),
 the `samples/jfk.wav` clip shipped by github.com/ggml-org/whisper.cpp.
 """
 
+import array
 import io
 import json
+import math
 import os
+import signal
 import socket
 import subprocess
 import time
@@ -29,6 +33,10 @@ REPO = Path(__file__).resolve().parents[2]
 FIXTURE = Path(__file__).parent / "fixtures" / "jfk.wav"
 EXPECTED_WORDS = ["ask not", "country"]
 STT_MODELS = os.environ.get("VOXBRIDGE_STT_MODELS", "whisper-tiny").split(",")
+TTS_MODELS = [m for m in os.environ.get("VOXBRIDGE_TTS_MODELS", "").split(",") if m]
+SPEECH_SAMPLE_RATE = 24_000
+# A text-to-speech model the validation tests name; none of them gets far enough to start it.
+TTS_MODEL = "maya2-native"
 STARTUP_TIMEOUT_S = 30
 
 
@@ -154,6 +162,165 @@ def test_too_short_audio_is_400(client: openai.OpenAI, n_samples: int) -> None:
         )
 
 
+def manifest(model: str) -> dict:
+    return tomllib.loads((REPO / "models" / f"{model}.toml").read_text())
+
+
+def test_voices_lists_each_models_voices(server: str) -> None:
+    voices = get_json(f"{server}/v1/audio/voices?model={TTS_MODEL}")["data"]
+    assert [v["id"] for v in voices] == manifest(TTS_MODEL)["voices"]
+    assert {v["model"] for v in voices} == {TTS_MODEL}
+    every = get_json(f"{server}/v1/audio/voices")["data"]
+    assert len(every) >= len(voices)
+    with pytest.raises(urllib.error.HTTPError) as e:
+        get_json(f"{server}/v1/audio/voices?model=no-such-model")
+    assert e.value.code == 404
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        {"input": ""},
+        {"input": "x" * 4097},
+        {"voice": "alloy"},
+        {"model": STT_MODELS[0]},
+        {"speed": 1.5},
+        {"response_format": "mp3"},
+        {"extra_body": {"language": "fr"}},
+        {"instructions": "speak slowly"},
+    ],
+    ids=lambda change: next(iter(change)),
+)
+def test_bad_speech_request_is_400_and_starts_nothing(
+    client: openai.OpenAI, server: str, change: dict
+) -> None:
+    request = {
+        "model": TTS_MODEL,
+        "voice": manifest(TTS_MODEL)["voices"][0],
+        "input": "Hello.",
+    }
+    with pytest.raises(openai.BadRequestError):
+        client.audio.speech.create(**(request | change))
+    if TTS_MODEL not in TTS_MODELS:
+        listed = get_json(f"{server}/v1/audio/models")["data"]
+        assert not next(m for m in listed if m["id"] == TTS_MODEL)["loaded"]
+
+
+def test_unknown_speech_model_is_404(client: openai.OpenAI) -> None:
+    with pytest.raises(openai.NotFoundError):
+        client.audio.speech.create(model="no-such-model", voice="Ahana", input="Hi.")
+
+
+SENTENCES = {
+    "hi": "नमस्ते, आज मौसम बहुत अच्छा है। चलिए बाहर घूमने चलते हैं।",
+    "en": "The weather is lovely today, so let us go for a walk.",
+}
+
+
+def speech_request(model: str) -> dict:
+    """The model's first voice, speaking Hindi if it can, else English."""
+    m = manifest(model)
+    language = next(lang for lang in SENTENCES if lang in m["languages"])
+    return {
+        "model": model,
+        "voice": m["voices"][0],
+        "input": SENTENCES[language],
+        "extra_body": {"language": language},
+    }
+
+
+def check_speech(pcm: bytes) -> float:
+    """Seconds of 24 kHz 16-bit mono audio in `pcm`, which must be speech-like, not silence."""
+    samples = array.array("h", pcm[: len(pcm) // 2 * 2])
+    seconds = len(samples) / SPEECH_SAMPLE_RATE
+    # Each sentence takes a few seconds to say.
+    assert 1.5 < seconds < 15, seconds
+    rms = math.sqrt(sum(s * s for s in samples) / len(samples)) / 32768
+    assert rms > 0.01, f"near silence: rms {rms}"
+    return seconds
+
+
+@pytest.mark.parametrize("model", TTS_MODELS)
+def test_speech_wav(client: openai.OpenAI, model: str) -> None:
+    audio = client.audio.speech.create(
+        **speech_request(model), response_format="wav"
+    ).content
+    assert audio[:4] == b"RIFF" and audio[8:12] == b"WAVE"
+    channels, rate = (
+        int.from_bytes(audio[22:24], "little"),
+        int.from_bytes(audio[24:28], "little"),
+    )
+    assert (channels, rate) == (1, SPEECH_SAMPLE_RATE)
+    check_speech(audio[44:])
+
+
+@pytest.mark.parametrize("model", TTS_MODELS)
+def test_speech_streams_pcm_as_it_is_generated(
+    client: openai.OpenAI, model: str
+) -> None:
+    started = time.monotonic()
+    arrivals, pcm = [], b""
+    with client.audio.speech.with_streaming_response.create(
+        **speech_request(model), response_format="pcm"
+    ) as response:
+        for chunk in response.iter_bytes():
+            arrivals.append(time.monotonic() - started)
+            pcm += chunk
+    seconds = check_speech(pcm)
+    # Audio arrived in pieces, the first well before the last: streamed, not buffered.
+    assert len(arrivals) > 2, arrivals
+    assert arrivals[0] < arrivals[-1] / 2, (arrivals[0], arrivals[-1], seconds)
+
+
+@pytest.mark.parametrize("model", TTS_MODELS)
+def test_worker_exits_when_the_core_dies(model: str) -> None:
+    """However the core ends, even by SIGKILL, the worker's pipes to it close; it must exit."""
+    m = manifest(model)
+    backend = next(b for b in m["backends"] if b["runtime"] == "worker")
+    port = free_port()
+    command = [
+        arg.replace("{port}", str(port))
+        .replace("{repository}", m["repository"])
+        .replace("{revision}", m["revision"])
+        for arg in backend["command"]
+    ]
+    worker = subprocess.Popen(
+        command,
+        cwd=REPO,
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        start_new_session=True,
+    )
+    try:
+        deadline = time.monotonic() + 300
+        while True:
+            assert worker.poll() is None, "worker exited while starting"
+            try:
+                get_json(f"http://127.0.0.1:{port}/health")
+                break
+            except (urllib.error.URLError, ConnectionError):
+                assert time.monotonic() < deadline, "worker never became healthy"
+                time.sleep(0.2)
+        for pipe in (worker.stdin, worker.stdout, worker.stderr):
+            pipe.close()
+        worker.wait(timeout=10)
+        # Its whole process group, including what `uv run` started, is gone too.
+        deadline = time.monotonic() + 5
+        while True:
+            try:
+                os.killpg(worker.pid, 0)
+            except ProcessLookupError:
+                break
+            assert time.monotonic() < deadline, "a process of the worker outlived it"
+            time.sleep(0.1)
+    finally:
+        try:
+            os.killpg(worker.pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+
+
 def test_models_lists_every_manifest(server: str) -> None:
     manifests = {
         tomllib.loads(p.read_text())["id"] for p in (REPO / "models").glob("*.toml")
@@ -170,6 +337,7 @@ def test_models_lists_every_manifest(server: str) -> None:
             "license",
             "class",
             "limits",
+            "voices",
             "backends",
             "available",
             "loaded",

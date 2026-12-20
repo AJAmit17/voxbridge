@@ -32,3 +32,8 @@ platform = "macos-arm64"
 runtime = "whisper.cpp"
 file = "ggml-tiny.bin"
 quantization = "f16"
+
+# Measured 2026-12-20 on an Apple M5 with 24 GB, Metal build: growth of the server process footprint after loading it and transcribing the 11-second jfk.wav.
+# A single reading, used for the memory budget.
+[backends.measured]
+footprint_mb = 140

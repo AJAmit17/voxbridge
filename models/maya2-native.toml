@@ -1,0 +1,54 @@
+id = "maya2-native"
+repository = "maya-research/maya2-native"
+revision = "87a83efdd6551e038246b6b37836a6264713eec3"
+class = "default"
+tasks = ["tts"]
+# The model card's language table, the same 12 codes as mlx-audio's port (tts/models/maya2/config.py, LANGUAGES).
+languages = ["as", "bn", "en", "gu", "hi", "kn", "ml", "mr", "or", "pa", "ta", "te"]
+# The model card's voice table, the same 20 names as mlx-audio's port (VOICES). Names match without regard to case.
+voices = [
+    "Ahana", "Vaidehi", "Malini", "Charvi", "Jahnavi", "Anirban", "Nakul", "Vasant", "Siddhant", "Satvik",
+    "Abhay", "Nivedita", "Ishwari", "Ritvik", "Vrinda", "Sreekar", "Kayal", "Shaunak", "Akshat", "Tanushree",
+]
+limits = [
+    "Output stops at 2 minutes of speech per request (mlx-audio's default of 1500 frames of 80 ms); VoxBridge does not split longer text yet.",
+    "Speed is fixed at 1.0.",
+    "Without `language`, text is read as English (`en`).",
+    "Each voice is trained on some languages only (see the model card); other combinations are cross-lingual and may sound less native. No voice is trained on Assamese.",
+    "English words inside Indic sentences vary by voice.",
+    "One generation at a time.",
+]
+
+# code: LICENSE in github.com/MayaResearch/maya2-native (Apache-2.0).
+# weights: the Hugging Face card's license metadata and its License section (Apache-2.0); not gated (Hub API, 2026-12-20).
+# Bundled: the Mimi codec weights (kyutai/moshiko-pytorch-bf16, CC-BY-4.0), listed in THIRD_PARTY_NOTICES.md.
+[license]
+code = "Apache-2.0"
+weights = "Apache-2.0"
+gated = false
+
+# The model also clones voices from reference audio. VoxBridge does not serve cloning yet (it
+# needs stored consent records), so the capability is left out.
+[capabilities]
+streaming = "native"
+
+# Worker: python/workers/maya2.py on mlx-audio 0.6.12. The Mimi codec is pinned at its own revision.
+[[backends]]
+platform = "macos-arm64"
+runtime = "worker"
+command = [
+    "uv", "run", "--directory", "python", "--extra", "mlx",
+    "python", "workers/maya2.py",
+    "--port", "{port}",
+    "--repository", "{repository}", "--revision", "{revision}",
+    "--codec", "kyutai/moshiko-pytorch-bf16", "--codec-revision", "2bfc9ae6e89079a5cc7ed2a68436010d91a3d289",
+]
+quantization = "bf16"
+
+# Measured 2026-12-20 on an Apple M5 with 24 GB, full-precision (bf16) weights: one 8-second Hindi
+# sentence, voice Ahana, warm, streaming in 0.32 s chunks (python/scripts/tts_probe.py). Single
+# readings, not a benchmark.
+[backends.measured]
+footprint_mb = 5950
+real_time_factor = 0.9
+time_to_first_audio_ms = 360

@@ -1,49 +1,121 @@
-//! Loaded models: each is loaded on its first request and kept for later ones.
+//! Models in use: each starts on its first request, in the core or as a worker process, and
+//! stays until the memory budget needs its room or the server stops.
 
 use std::collections::HashMap;
-use std::future::Future;
-use std::sync::{Arc, Mutex};
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::Duration;
 
-use anyhow::{Context, anyhow};
-use tokio::sync::{OwnedSemaphorePermit, Semaphore, watch};
+use anyhow::Context;
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
+use crate::adapter::WorkerAdapter;
 use crate::registry::{Registry, Runtime, Task};
 use crate::stt::SpeechToText;
+use crate::supervisor::{Lease, Resident, StartError, Supervisor};
 use crate::weights;
 use crate::whisper::Whisper;
+use crate::worker::Worker;
 
-/// Requests one model works on at once; more wait their turn. Two, so one long file does
-/// not stall every other request, while memory stays at two decoded files and two
+/// Requests a speech-to-text model works on at once; more wait their turn. Two, so one long
+/// file does not stall every other request, while memory stays at two decoded files and two
 /// inference states per model.
-const CONCURRENT_REQUESTS: usize = 2;
+const CONCURRENT_TRANSCRIPTIONS: usize = 2;
+
+/// Utterances a worker generates at once. One: a second generation on the same GPU only slows
+/// the first.
+const CONCURRENT_SYNTHESES: usize = 1;
+
+/// The longest a request waits for its turn before it is told to try again.
+const TURN_WAIT: Duration = Duration::from_secs(120);
+
+/// How long a worker has to load its model and answer its health check. Generous, because a
+/// worker downloads its weights on first use.
+const WORKER_STARTUP: Duration = Duration::from_secs(15 * 60);
 
 pub struct ModelManager {
     registry: Registry,
-    /// Speech-to-text models that have a backend on this platform.
-    speech_to_text: HashMap<String, Slot>,
+    residents: Supervisor<Loaded>,
+    /// Per model with a backend here: how many requests may use it at once.
+    turns: HashMap<String, Arc<Semaphore>>,
+    /// Where worker commands run from: the directory above the models directory.
+    worker_dir: PathBuf,
 }
 
-struct Slot {
-    model: LoadOnce<Arc<dyn SpeechToText>>,
-    turns: Arc<Semaphore>,
+/// A model that is up: inside the core, or as a worker process.
+#[derive(Clone)]
+pub enum Loaded {
+    SpeechToText(Arc<dyn SpeechToText>),
+    Worker(Arc<Worker>),
+}
+
+impl Resident for Loaded {
+    fn alive(&self) -> bool {
+        match self {
+            Self::SpeechToText(_) => true,
+            Self::Worker(worker) => worker.alive(),
+        }
+    }
+
+    async fn end(self) {
+        match self {
+            // Ended only when no request holds it, so this is the last reference: dropping it
+            // frees the weights.
+            Self::SpeechToText(model) => drop(model),
+            Self::Worker(worker) => worker.end().await,
+        }
+    }
+}
+
+/// Why a model could not be used.
+#[derive(Debug)]
+pub enum UseError {
+    /// Every turn stayed taken for [`TURN_WAIT`].
+    Busy,
+    Start(StartError),
+}
+
+/// A turn at a model and a hold on it: while this lives the model is not ended.
+pub struct InUse {
+    _turn: OwnedSemaphorePermit,
+    _lease: Lease<Loaded>,
 }
 
 impl ModelManager {
-    pub fn new(registry: Registry) -> Self {
-        let speech_to_text = registry
+    /// `budget_mb` bounds the summed measured footprint of the models that are up at once.
+    pub fn new(registry: Registry, budget_mb: u64, worker_dir: PathBuf) -> Self {
+        let here: Vec<_> = registry
             .iter()
-            .filter(|m| m.has_task(Task::Stt) && m.backend_here().is_some())
-            .map(|m| {
-                let slot = Slot {
-                    model: LoadOnce::default(),
-                    turns: Arc::new(Semaphore::new(CONCURRENT_REQUESTS)),
+            .filter_map(|m| Some((m, m.backend_here()?)))
+            .collect();
+        for (manifest, backend) in &here {
+            if backend.footprint_mb() == 0 {
+                eprintln!(
+                    "warning: `{}` has no measured footprint here; the memory budget counts it as 0 MB",
+                    manifest.id
+                );
+            }
+        }
+        let residents = Supervisor::new(
+            budget_mb,
+            here.iter()
+                .map(|(m, backend)| (m.id.clone(), backend.footprint_mb())),
+        );
+        let turns = here
+            .iter()
+            .map(|(m, backend)| {
+                let turns = match backend.runtime {
+                    Runtime::WhisperCpp => CONCURRENT_TRANSCRIPTIONS,
+                    Runtime::Worker => CONCURRENT_SYNTHESES,
                 };
-                (m.id.clone(), slot)
+                (m.id.clone(), Arc::new(Semaphore::new(turns)))
             })
             .collect();
         Self {
             registry,
-            speech_to_text,
+            residents,
+            turns,
+            worker_dir,
         }
     }
 
@@ -52,177 +124,206 @@ impl ModelManager {
     }
 
     pub fn is_loaded(&self, id: &str) -> bool {
-        self.speech_to_text
-            .get(id)
-            .is_some_and(|slot| slot.model.is_ready())
+        self.turns.contains_key(id) && self.residents.is_loaded(id)
     }
 
-    /// The speech-to-text model `id`, loaded if needed, and a turn to use it: hold the
-    /// permit for as long as the work for this request runs.
+    /// The speech-to-text model `id`, loaded if needed. Hold the [`InUse`] for as long as the
+    /// work for this request runs.
     pub async fn speech_to_text(
         &self,
         id: &str,
-    ) -> anyhow::Result<(Arc<dyn SpeechToText>, OwnedSemaphorePermit)> {
-        let slot = self
-            .speech_to_text
-            .get(id)
-            .with_context(|| format!("`{id}` is not a speech-to-text model on this platform"))?;
-        let manifest = self.registry.get(id).expect("slots come from the registry");
-        let backend = manifest.backend_here().expect("slots have a backend here");
-        let (repository, revision, file, runtime) = (
+    ) -> Result<(Arc<dyn SpeechToText>, InUse), UseError> {
+        let in_use = self.use_model(id, Task::Stt).await?;
+        match &*in_use._lease {
+            Loaded::SpeechToText(model) => Ok((model.clone(), in_use)),
+            Loaded::Worker(_) => Err(not_supported(id, "a speech-to-text worker")),
+        }
+    }
+
+    /// The worker for text-to-speech model `id`, started if needed. Hold the [`InUse`] until
+    /// the audio has been sent.
+    pub async fn text_to_speech(&self, id: &str) -> Result<(WorkerAdapter, InUse), UseError> {
+        let in_use = self.use_model(id, Task::Tts).await?;
+        match &*in_use._lease {
+            Loaded::Worker(worker) => Ok((worker.adapter().clone(), in_use)),
+            Loaded::SpeechToText(_) => Err(not_supported(id, "a native text-to-speech model")),
+        }
+    }
+
+    async fn use_model(&self, id: &str, task: Task) -> Result<InUse, UseError> {
+        let manifest = self.registry.get(id).filter(|m| m.has_task(task));
+        let (Some(manifest), Some(turns)) = (manifest, self.turns.get(id)) else {
+            return Err(not_supported(id, "a model without a backend here"));
+        };
+        let backend = manifest
+            .backend_here()
+            .expect("turns exist only with a backend");
+        let turn = tokio::time::timeout(TURN_WAIT, turns.clone().acquire_owned())
+            .await
+            .map_err(|_| UseError::Busy)?
+            .expect("semaphores are never closed");
+
+        let (repository, revision, id) = (
             manifest.repository.clone(),
             manifest.revision.clone(),
-            backend.file.clone(),
-            backend.runtime,
+            id.to_owned(),
         );
-        let turn = slot.turns.clone().acquire_owned().await?;
-        let model = slot
-            .model
-            .get_or_load(|| async move {
-                let path = weights::fetch(&repository, &revision, &file).await?;
-                match runtime {
-                    Runtime::WhisperCpp => {
+        let lease = match backend.runtime {
+            Runtime::WhisperCpp => {
+                let file = backend
+                    .file
+                    .clone()
+                    .expect("validated: whisper.cpp has a file");
+                self.residents
+                    .acquire(&id, move || async move {
+                        let path = weights::fetch(&repository, &revision, &file).await?;
                         let model = tokio::task::spawn_blocking(move || {
                             Whisper::new(&path.to_string_lossy())
                                 .with_context(|| format!("loading {}", path.display()))
                         })
                         .await??;
-                        Ok(Arc::new(model) as Arc<dyn SpeechToText>)
-                    }
-                }
-            })
-            .await?;
-        Ok((model, turn))
-    }
-}
-
-type Shared<T> = Option<Result<T, Arc<anyhow::Error>>>;
-
-enum LoadState<T> {
-    Idle,
-    Loading(watch::Receiver<Shared<T>>),
-    Ready(T),
-}
-
-/// A value loaded once, by a task of its own: a caller that gives up waiting neither
-/// cancels the load nor causes a second one. A failed load leaves it empty for a retry.
-pub struct LoadOnce<T> {
-    state: Arc<Mutex<LoadState<T>>>,
-}
-
-impl<T> Default for LoadOnce<T> {
-    fn default() -> Self {
-        Self {
-            state: Arc::new(Mutex::new(LoadState::Idle)),
-        }
-    }
-}
-
-impl<T: Clone + Send + Sync + 'static> LoadOnce<T> {
-    pub fn is_ready(&self) -> bool {
-        matches!(*self.state.lock().unwrap(), LoadState::Ready(_))
-    }
-
-    /// The value, starting `load` on a task of its own if no load is running.
-    pub async fn get_or_load<F, Fut>(&self, load: F) -> anyhow::Result<T>
-    where
-        F: FnOnce() -> Fut,
-        Fut: Future<Output = anyhow::Result<T>> + Send + 'static,
-    {
-        let mut receiver = {
-            let mut state = self.state.lock().unwrap();
-            match &*state {
-                LoadState::Ready(value) => return Ok(value.clone()),
-                LoadState::Loading(receiver) => receiver.clone(),
-                LoadState::Idle => {
-                    let (sender, receiver) = watch::channel(None);
-                    *state = LoadState::Loading(receiver.clone());
-                    let shared = self.state.clone();
-                    // The load runs on its own task so a panic in it still reaches the
-                    // waiters as an error and resets the state.
-                    let load = tokio::spawn(load());
-                    tokio::spawn(async move {
-                        let result = match load.await {
-                            Ok(result) => result.map_err(Arc::new),
-                            Err(e) => Err(Arc::new(anyhow!("loading failed: {e}"))),
-                        };
-                        *shared.lock().unwrap() = match &result {
-                            Ok(value) => LoadState::Ready(value.clone()),
-                            Err(_) => LoadState::Idle,
-                        };
-                        let _ = sender.send(Some(result));
-                    });
-                    receiver
-                }
+                        Ok(Loaded::SpeechToText(Arc::new(model)))
+                    })
+                    .await
             }
-        };
-        let done = receiver
-            .wait_for(Option::is_some)
-            .await
-            .map_err(|_| anyhow!("loading ended without a result"))?;
-        match done.as_ref().expect("waited for Some") {
-            Ok(value) => Ok(value.clone()),
-            Err(e) => Err(anyhow!("{e:#}")),
+            Runtime::Worker => {
+                let command: Vec<String> = backend
+                    .command
+                    .iter()
+                    .flatten()
+                    .map(|a| {
+                        a.replace("{repository}", &repository)
+                            .replace("{revision}", &revision)
+                    })
+                    .collect();
+                let dir = self.worker_dir.clone();
+                let model = id.clone();
+                self.residents
+                    .acquire(&id, move || async move {
+                        let worker = Worker::start(&model, &command, &dir, WORKER_STARTUP).await?;
+                        Ok(Loaded::Worker(Arc::new(worker)))
+                    })
+                    .await
+            }
         }
+        .map_err(UseError::Start)?;
+        Ok(InUse {
+            _turn: turn,
+            _lease: lease,
+        })
+    }
+
+    /// End every model, workers included. Called once, as the server stops.
+    pub async fn shutdown(&self) {
+        self.residents.shutdown().await;
     }
 }
 
+/// The gateway validates before asking, so this is an internal inconsistency.
+fn not_supported(id: &str, what: &str) -> UseError {
+    UseError::Start(StartError::Failed(Arc::new(anyhow::anyhow!(
+        "`{id}` was asked for but is {what}"
+    ))))
+}
+
+/// The supervisor's guarantees with real worker processes: stand-ins that need no model.
 #[cfg(test)]
 mod tests {
-    use std::sync::atomic::{AtomicUsize, Ordering};
-    use std::time::Duration;
-
     use super::*;
+    use crate::standin::{Standins, gone, process_exists};
 
-    /// A loader that counts its runs and takes 200 ms; it fails while `failures` lasts.
-    fn counting(
-        loads: Arc<AtomicUsize>,
-        failures: usize,
-    ) -> impl FnOnce() -> std::pin::Pin<Box<dyn Future<Output = anyhow::Result<u32>> + Send>> {
-        move || {
-            Box::pin(async move {
-                let run = loads.fetch_add(1, Ordering::SeqCst);
-                tokio::time::sleep(Duration::from_millis(200)).await;
-                if run < failures {
-                    anyhow::bail!("load {run} failed");
-                }
-                Ok(7)
-            })
-        }
+    fn manager(standins: &Standins, registry: Registry, budget_mb: u64) -> ModelManager {
+        ModelManager::new(registry, budget_mb, standins.dir.clone())
+    }
+
+    fn all(pids: &[[u32; 2]]) -> Vec<u32> {
+        pids.iter().flatten().copied().collect()
     }
 
     #[tokio::test]
-    async fn requests_that_give_up_do_not_cause_a_second_load() {
-        let once = Arc::new(LoadOnce::default());
-        let loads = Arc::new(AtomicUsize::new(0));
+    async fn requests_that_give_up_start_one_worker() {
+        let (standins, registry) = Standins::new("abandon", &[("a", 10, &["--slow-start", "0.5"])]);
+        let models = Arc::new(manager(&standins, registry, 100));
         for _ in 0..3 {
-            let (once, load) = (once.clone(), counting(loads.clone(), 0));
-            let request = tokio::spawn(async move { once.get_or_load(load).await });
-            tokio::time::sleep(Duration::from_millis(20)).await;
+            let m = models.clone();
+            let request = tokio::spawn(async move { m.text_to_speech("a").await.map(|_| ()) });
+            tokio::time::sleep(Duration::from_millis(100)).await;
             request.abort();
         }
-        assert_eq!(
-            once.get_or_load(counting(loads.clone(), 0)).await.unwrap(),
-            7
-        );
-        assert_eq!(
-            once.get_or_load(counting(loads.clone(), 0)).await.unwrap(),
-            7
-        );
-        assert_eq!(loads.load(Ordering::SeqCst), 1);
-        assert!(once.is_ready());
+        // Two more at once, each letting go when served: one turn at a time.
+        let both = futures_util::future::join(
+            async { models.text_to_speech("a").await.map(drop) },
+            async {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+                models.text_to_speech("a").await.map(drop)
+            },
+        )
+        .await;
+        assert!(both.0.is_ok() && both.1.is_ok());
+        assert_eq!(standins.pids("a").len(), 1, "{:?}", standins.pids("a"));
+        models.shutdown().await;
     }
 
     #[tokio::test]
-    async fn a_failed_load_can_be_retried() {
-        let once = LoadOnce::default();
-        let loads = Arc::new(AtomicUsize::new(0));
-        assert!(once.get_or_load(counting(loads.clone(), 1)).await.is_err());
-        assert!(!once.is_ready());
-        assert_eq!(
-            once.get_or_load(counting(loads.clone(), 1)).await.unwrap(),
-            7
+    async fn the_least_recently_used_idle_worker_is_ended_to_make_room() {
+        let (standins, registry) =
+            Standins::new("lru", &[("a", 40, &[]), ("b", 40, &[]), ("c", 40, &[])]);
+        let models = manager(&standins, registry, 100);
+        for id in ["a", "b", "a", "c"] {
+            drop(models.text_to_speech(id).await.unwrap());
+        }
+        assert!(gone(&all(&standins.pids("b"))), "b was not ended");
+        assert!(all(&standins.pids("a")).into_iter().all(process_exists));
+        assert!(models.is_loaded("a") && models.is_loaded("c") && !models.is_loaded("b"));
+        models.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn a_worker_in_use_is_never_ended() {
+        let (standins, registry) = Standins::new("busy", &[("a", 60, &[]), ("b", 60, &[])]);
+        let models = manager(&standins, registry, 100);
+        let in_use = models.text_to_speech("a").await.unwrap();
+        let err = models.text_to_speech("b").await.err().unwrap();
+        assert!(
+            matches!(err, UseError::Start(StartError::NoRoom { .. })),
+            "{err:?}"
         );
-        assert_eq!(loads.load(Ordering::SeqCst), 2);
+        assert!(all(&standins.pids("a")).into_iter().all(process_exists));
+        assert!(standins.pids("b").is_empty());
+
+        drop(in_use);
+        drop(models.text_to_speech("b").await.unwrap());
+        assert!(gone(&all(&standins.pids("a"))), "a was not ended once idle");
+        models.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn a_crashed_worker_is_reaped_and_the_next_request_starts_a_fresh_one() {
+        let (standins, registry) = Standins::new("crash", &[("a", 10, &[])]);
+        let models = manager(&standins, registry, 100);
+        drop(models.text_to_speech("a").await.unwrap());
+        let [pid, child] = standins.pids("a")[0];
+        // SAFETY: `kill` has no memory-safety preconditions.
+        unsafe { libc::kill(pid as libc::pid_t, libc::SIGKILL) };
+        assert!(gone(&[pid]) || !models.is_loaded("a"));
+
+        let (worker, _in_use) = models.text_to_speech("a").await.unwrap();
+        assert!(worker.healthy().await);
+        assert_eq!(standins.pids("a").len(), 2);
+        // The crashed worker's child is in its process group and is ended with it.
+        assert!(gone(&[pid, child]), "{pid} or {child} outlived the crash");
+        models.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn shutdown_ends_every_worker_even_one_in_use() {
+        let (standins, registry) = Standins::new("shutdown", &[("a", 10, &[]), ("b", 10, &[])]);
+        let models = manager(&standins, registry, 100);
+        let _in_use = models.text_to_speech("a").await.unwrap();
+        drop(models.text_to_speech("b").await.unwrap());
+        models.shutdown().await;
+        let pids = [all(&standins.pids("a")), all(&standins.pids("b"))].concat();
+        assert_eq!(pids.len(), 4);
+        assert!(gone(&pids), "a worker outlived shutdown");
     }
 }

@@ -131,7 +131,7 @@ SYSTEM_MAP = dict(
 
         B("remote", 560, 1920, 480, 150, "ext", "Remote upstream\na hosted VoxBridge, or any\nOpenAI-compatible speech server"),
         G("workers", 1160, 1900, 1570, 450, "worker", "Python worker processes (Python 3.12), one per heavy model", align="right"),
-        B("w_maya", 1190, 1960, 490, 300, "worker", "Worker process: Maya 2\ntext-to-speech, Indic languages\n\nMac: mlx-audio server\nrunning Maya 2 Native\n\nLinux: Maya 2's upstream\nGPU server"),
+        B("w_maya", 1190, 1960, 490, 300, "worker", "Worker process: Maya 2\ntext-to-speech, Indic languages\n\nMac: a small worker of\nours on mlx-audio\n\nLinux: Maya 2's upstream\nGPU server"),
         B("w_qwen", 1700, 1960, 490, 300, "worker", "Worker process: Qwen3-TTS\ntext-to-speech, English,\nvoice design\n\nMac: a second mlx-audio\nserver running Qwen3-TTS\n\nLinux: Qwen3-TTS's upstream\nGPU server"),
         B("w_parler", 2210, 1960, 490, 300, "worker", "Worker process:\nIndic Parler-TTS\ntext-to-speech from a\nvoice description\n\nMac: small PyTorch worker\n\nLinux: PyTorch worker\non CUDA"),
         T("w_rule", 1190, 2280, "PyTorch and MLX never share a process. Unloading a model means ending its process:\nthe only reliable way its memory returns to the operating system.", 16),
@@ -217,7 +217,7 @@ LIFE_OF_A_REQUEST = dict(
         B("s_gw", C[1], S0 + 490, BW, 200, "core", "Gateway\n(axum + tokio)"),
         B("s_router", C[2], S0 + 490, BW, 200, "core", "Router\npicks the worker\nadapter from the\nmanifest + the\nhardware"),
         B("s_wadapter", C[3], S0 + 490, BW, 200, "core", "Worker adapter\n(OpenAI audio\nAPI client)"),
-        B("s_worker", C[4], S0 + 490, BW, 200, "worker", "Text-to-speech\nworker process\n(for example Maya 2\non mlx-audio's\nserver)"),
+        B("s_worker", C[4], S0 + 490, BW, 200, "worker", "Text-to-speech\nworker process\n(for example Maya 2\non mlx-audio)"),
         B("s_registry", C[2], S0 + 200, BW, 140, "core", "Registry\nTOML manifests"),
         B("s_audio", C[3], S0 + 200, BW, 140, "core", "Audio\nencode the output\nformat"),
         B("s_super", C[3], S0 + 850, BW, 140, "core", "Worker supervisor"),

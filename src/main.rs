@@ -2,7 +2,9 @@ use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::Arc;
 
+use anyhow::Context;
 use clap::{Parser, Subcommand};
+use tokio::signal::unix::{SignalKind, signal};
 use voxbridge::gateway;
 use voxbridge::manager::ModelManager;
 use voxbridge::registry::Registry;
@@ -20,22 +22,43 @@ enum Command {
     Serve {
         #[arg(long, default_value = "127.0.0.1:8000")]
         bind: SocketAddr,
-        /// Directory of model manifests.
+        /// Directory of model manifests. Worker commands run from the directory above it.
         #[arg(long, default_value = "models")]
         models: PathBuf,
+        /// Memory the loaded models may take together, in megabytes, counted from each
+        /// manifest's measured footprint. Idle models are unloaded to stay inside it.
+        #[arg(long, default_value_t = 14_000)]
+        memory_budget_mb: u64,
     },
 }
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
-    let Command::Serve { bind, models } = Cli::parse().command;
+    let Command::Serve {
+        bind,
+        models,
+        memory_budget_mb,
+    } = Cli::parse().command;
+    let models = std::fs::canonicalize(&models)
+        .with_context(|| format!("models directory {}", models.display()))?;
     let registry = Registry::load(&models)?;
+    let worker_dir = models.parent().unwrap_or(&models).to_owned();
+    let manager = Arc::new(ModelManager::new(registry, memory_budget_mb, worker_dir));
+
     let listener = tokio::net::TcpListener::bind(bind).await?;
-    eprintln!("voxbridge listening on http://{}", listener.local_addr()?);
-    axum::serve(
-        listener,
-        gateway::router(Arc::new(ModelManager::new(registry))),
-    )
-    .await?;
+    eprintln!(
+        "voxbridge listening on http://{} (memory budget {memory_budget_mb} MB)",
+        listener.local_addr()?
+    );
+    let mut terminate = signal(SignalKind::terminate())?;
+    let server = axum::serve(listener, gateway::router(manager.clone()));
+    tokio::select! {
+        result = async { server.await } => result?,
+        _ = tokio::signal::ctrl_c() => eprintln!("interrupted; stopping"),
+        _ = terminate.recv() => eprintln!("terminated; stopping"),
+    }
+    // Workers are separate processes: they must not outlive the server. In-flight requests are
+    // cut off; their tasks are dropped with the runtime.
+    manager.shutdown().await;
     Ok(())
 }

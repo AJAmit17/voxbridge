@@ -33,3 +33,8 @@ platform = "macos-arm64"
 runtime = "whisper.cpp"
 file = "ggml-large-v3-turbo.bin"
 quantization = "f16"
+
+# Measured 2026-12-20 on an Apple M5 with 24 GB, Metal build: peak footprint of the server process after loading it and transcribing one 5-second clip (1738 MB after).
+# A single reading, used for the memory budget.
+[backends.measured]
+footprint_mb = 1825

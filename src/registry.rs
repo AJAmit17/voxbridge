@@ -26,6 +26,9 @@ pub struct Manifest {
     pub backends: Vec<Backend>,
     #[serde(default)]
     pub limits: Vec<String>,
+    /// Named voices a text-to-speech model ships with.
+    #[serde(default)]
+    pub voices: Vec<String>,
 }
 
 #[derive(Debug, Deserialize, Serialize)]
@@ -66,8 +69,12 @@ pub enum Mark {
 pub struct Backend {
     pub platform: Platform,
     pub runtime: Runtime,
-    /// Weights file inside the repository.
-    pub file: String,
+    /// Weights file inside the repository, for a model the core runs itself.
+    pub file: Option<String>,
+    /// How to start a worker process for this model: program and arguments, run from the
+    /// directory above the models directory. `{port}` becomes the loopback port the worker
+    /// must listen on, `{repository}` and `{revision}` the manifest's own fields.
+    pub command: Option<Vec<String>>,
     pub quantization: Option<String>,
     pub measured: Option<Measured>,
 }
@@ -99,6 +106,9 @@ impl Platform {
 pub enum Runtime {
     #[serde(rename = "whisper.cpp")]
     WhisperCpp,
+    /// A process of its own that serves the OpenAI audio API on loopback.
+    #[serde(rename = "worker")]
+    Worker,
 }
 
 /// Numbers from a run on the backend's platform; each is absent until measured.
@@ -152,14 +162,35 @@ impl Manifest {
             "field `class`: a gated model must be `experimental`, not `default`"
         );
         for backend in &self.backends {
-            // Joined onto the cache path: it must stay inside the repository's snapshot.
-            let file = &backend.file;
-            ensure!(
-                !file.is_empty()
-                    && !file.starts_with(['/', '\\'])
-                    && file.split(['/', '\\']).all(|c| c != ".."),
-                "field `backends.file`: expected a relative path inside the repository, got `{file}`"
-            );
+            match backend.runtime {
+                Runtime::WhisperCpp => {
+                    ensure!(
+                        backend.command.is_none(),
+                        "field `backends.command`: a whisper.cpp backend runs in the core"
+                    );
+                    // Joined onto the cache path: it must stay inside the repository's snapshot.
+                    let file = backend.file.as_deref().unwrap_or_default();
+                    ensure!(
+                        !file.is_empty()
+                            && !file.starts_with(['/', '\\'])
+                            && file.split(['/', '\\']).all(|c| c != ".."),
+                        "field `backends.file`: expected a relative path inside the repository, got `{file}`"
+                    );
+                }
+                Runtime::Worker => {
+                    ensure!(
+                        backend.file.is_none(),
+                        "field `backends.file`: a worker loads its own weights"
+                    );
+                    ensure!(
+                        backend
+                            .command
+                            .as_ref()
+                            .is_some_and(|c| c.iter().any(|a| a.contains("{port}"))),
+                        "field `backends.command`: a worker needs a command that takes `{{port}}`"
+                    );
+                }
+            }
         }
         Ok(())
     }
@@ -172,6 +203,24 @@ impl Manifest {
     pub fn backend_here(&self) -> Option<&Backend> {
         let here = Platform::current()?;
         self.backends.iter().find(|b| b.platform == here)
+    }
+
+    /// The voice named `name`, in the manifest's spelling. Names match without regard to case.
+    pub fn voice(&self, name: &str) -> Option<&str> {
+        self.voices
+            .iter()
+            .find(|v| v.eq_ignore_ascii_case(name))
+            .map(String::as_str)
+    }
+}
+
+impl Backend {
+    /// Memory the model takes once loaded, as measured; 0 when not measured yet.
+    pub fn footprint_mb(&self) -> u64 {
+        self.measured
+            .as_ref()
+            .and_then(|m| m.footprint_mb)
+            .map_or(0, |mb| mb.ceil() as u64)
     }
 }
 
@@ -246,7 +295,7 @@ mod tests {
         assert!(m.has_task(Task::Stt));
         assert_eq!(m.capabilities["segment_timestamps"], Mark::Native);
         assert_eq!(m.backends[0].runtime, Runtime::WhisperCpp);
-        assert_eq!(m.backends[0].file, "ggml-tiny.bin");
+        assert_eq!(m.backends[0].file.as_deref(), Some("ggml-tiny.bin"));
         assert!(m.backends[0].measured.is_none());
     }
 
@@ -329,5 +378,60 @@ mod tests {
         .unwrap();
         assert!(registry.get("whisper-tiny").is_some());
         assert!(registry.get("whisper-large-v3-turbo").is_some());
+        let maya = registry.get("maya2-native").unwrap();
+        assert!(maya.has_task(Task::Tts));
+        assert_eq!(maya.voice("ahana"), Some("Ahana"));
+        assert_eq!(maya.backends[0].runtime, Runtime::Worker);
+    }
+
+    const WORKER: &str = r#"
+        id = "speaker"
+        repository = "owner/speaker"
+        revision = "5359861c739e955e79d9a303bcbc70fb988958b1"
+        class = "default"
+        tasks = ["tts"]
+        voices = ["Ahana"]
+        license = { code = "MIT", weights = "MIT", gated = false }
+
+        [[backends]]
+        platform = "macos-arm64"
+        runtime = "worker"
+        command = ["python3", "worker.py", "--port", "{port}"]
+        measured = { footprint_mb = 5949.5 }
+    "#;
+
+    #[test]
+    fn parses_a_worker_backend() {
+        let m = Manifest::parse(WORKER).unwrap();
+        assert_eq!(m.backends[0].runtime, Runtime::Worker);
+        assert_eq!(m.backends[0].footprint_mb(), 5950);
+        assert_eq!(m.voice("AHANA"), Some("Ahana"));
+        assert_eq!(m.voice("alloy"), None);
+    }
+
+    #[test]
+    fn a_worker_needs_a_command_with_a_port_and_no_file() {
+        for (from, to) in [
+            (
+                r#"command = ["python3", "worker.py", "--port", "{port}"]"#,
+                "",
+            ),
+            (r#""--port", "{port}""#, r#""--port", "8000""#),
+            (
+                "runtime = \"worker\"",
+                "runtime = \"worker\"\nfile = \"x.bin\"",
+            ),
+        ] {
+            let text = WORKER.replace(from, to);
+            assert_ne!(text, WORKER);
+            let err = Manifest::parse(&text).unwrap_err().to_string();
+            assert!(err.contains("`backends."), "{to}: {err}");
+        }
+        let native = VALID.replace(
+            "file = \"ggml-tiny.bin\"",
+            "file = \"ggml-tiny.bin\"\ncommand = [\"{port}\"]",
+        );
+        let err = Manifest::parse(&native).unwrap_err().to_string();
+        assert!(err.contains("`backends.command`"), "{err}");
     }
 }
