@@ -1591,7 +1591,7 @@ mod tests {
     /// Manifests for the stand-ins, with a backend on every platform.
     fn registry() -> Registry {
         let backends = |runtime: &str| {
-            ["macos-arm64", "linux-cpu", "linux-cuda"]
+            ["macos-arm64", "linux-cuda", "linux-arm64", "linux-x86_64"]
                 .iter()
                 .map(|platform| match runtime {
                     "worker" => format!(
