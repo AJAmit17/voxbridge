@@ -19,6 +19,7 @@ the `samples/jfk.wav` clip shipped by github.com/ggml-org/whisper.cpp. Fixture
 
 import array
 import base64
+import http.client
 import io
 import json
 import math
@@ -33,6 +34,7 @@ import threading
 import time
 import tomllib
 import urllib.error
+import urllib.parse
 import urllib.request
 import wave
 from collections.abc import Iterator
@@ -743,6 +745,42 @@ def test_models_state_the_server_limits(client: openai.OpenAI, server: str) -> N
             voice=manifest(TTS_MODEL)["voices"][0],
             input="x" * (limits["max_speech_input_chars"] + 1),
         )
+
+
+def raw_post(base: str, path: str, body: bytes, headers: dict) -> tuple[int, dict]:
+    """POST `body` as Python's `http.client` does: all of it before reading the answer."""
+    url = urllib.parse.urlsplit(base)
+    conn = http.client.HTTPConnection(url.hostname, url.port, timeout=60)
+    try:
+        conn.request("POST", path, body, headers)
+        response = conn.getresponse()
+        return response.status, json.loads(response.read())
+    finally:
+        conn.close()
+
+
+@pytest.mark.parametrize(
+    "origin, size, status",
+    [("http://evil.test", 20 * 1024 * 1024, 403), (None, 30 * 1024 * 1024, 413)],
+    ids=["refused-page", "oversized"],
+)
+def test_a_refused_upload_is_answered_readably(
+    server: str, origin: str | None, size: int, status: int
+) -> None:
+    """Refused before or while the upload is read, the client still reads the answer rather
+    than a broken pipe."""
+    boundary = "x"
+    body = (
+        f'--{boundary}\r\nContent-Disposition: form-data; name="model"\r\n\r\n'
+        f"{STT_MODELS[0]}\r\n--{boundary}\r\nContent-Disposition: form-data; "
+        'name="file"; filename="big.wav"\r\n\r\n'
+    ).encode() + bytes(size)
+    headers = {"Content-Type": f"multipart/form-data; boundary={boundary}"}
+    if origin:
+        headers["Origin"] = origin
+    got, answer = raw_post(server, "/v1/audio/transcriptions", body, headers)
+    assert got == status, answer
+    assert "message" in answer["error"]
 
 
 # Live sessions: WS /v1/realtime, through the official client's realtime support, which speaks the

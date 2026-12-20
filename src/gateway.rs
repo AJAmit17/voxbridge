@@ -7,7 +7,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use anyhow::{Context, anyhow, bail};
-use axum::body::{Body, Bytes};
+use axum::body::{Body, BodyDataStream, Bytes, HttpBody};
 use axum::extract::multipart::MultipartError;
 use axum::extract::rejection::JsonRejection;
 use axum::extract::{DefaultBodyLimit, Multipart, Query, Request, State};
@@ -55,6 +55,12 @@ const STDERR_KEPT: u64 = 4096;
 
 /// Seconds a client told to try again should wait.
 const RETRY_AFTER_S: u64 = 10;
+
+/// After a request is answered without reading all of its body (refused by the guard, or over
+/// a size limit), the rest is read and dropped for at most this long and this many bytes, so the
+/// client, still sending, gets to read the answer instead of a reset connection.
+const DRAIN_TIME: Duration = Duration::from_secs(if cfg!(test) { 2 } else { 10 });
+const DRAIN_BYTES: usize = 4 * MAX_UPLOAD_BYTES;
 
 pub fn router(models: Arc<ModelManager>, access: Access) -> Router {
     let api = Router::new()
@@ -131,17 +137,88 @@ impl Access {
     }
 }
 
-/// Every route behind the `Origin` and `Host` checks of `access`.
+/// Every route behind the `Origin` and `Host` checks of `access`. A request answered before its
+/// body was read, here or by a size limit, has the rest drained (see [`DrainOnDrop`]).
 pub fn guard(router: Router, access: Access) -> Router {
     router.layer(middleware::from_fn_with_state(
         Arc::new(access),
-        async |State(access): State<Arc<Access>>, request: Request, next: Next| match access
-            .check(request.headers())
-        {
-            Ok(()) => next.run(request).await,
-            Err(error) => error.into_response(),
+        async |State(access): State<Arc<Access>>, request: Request, next: Next| {
+            let request = drain_on_drop(request);
+            match access.check(request.headers()) {
+                Ok(()) => next.run(request).await,
+                Err(error) => error.into_response(),
+            }
         },
     ))
+}
+
+/// `request` with a body that is drained if dropped unread. A client that waits for
+/// `100 Continue` has sent nothing until the body is first read, so is not asked for it then.
+fn drain_on_drop(request: Request) -> Request {
+    if request.body().is_end_stream() {
+        return request;
+    }
+    let waits = request
+        .headers()
+        .get(header::EXPECT)
+        .is_some_and(|v| v.as_bytes().eq_ignore_ascii_case(b"100-continue"));
+    request.map(|body| {
+        Body::from_stream(DrainOnDrop {
+            body: Some(body.into_data_stream()),
+            drain: !waits,
+        })
+    })
+}
+
+/// A request body that, dropped before its end, reads and discards the rest on a task of its
+/// own, for at most [`DRAIN_TIME`] and [`DRAIN_BYTES`]. Hyper writes the answer meanwhile, so a
+/// client that sends its whole upload before reading, as most do, reads the answer rather
+/// than a reset; a client that sends more or slower is cut off as before.
+// ponytail: an upload more than [`DRAIN_BYTES`] past where reading stopped, or slower than
+// [`DRAIN_TIME`] allows, still ends in a reset for a client that reads only once it has sent.
+struct DrainOnDrop {
+    /// `None` once ended.
+    body: Option<BodyDataStream>,
+    drain: bool,
+}
+
+impl futures_util::Stream for DrainOnDrop {
+    type Item = Result<Bytes, axum::Error>;
+
+    fn poll_next(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Option<Self::Item>> {
+        let Some(body) = self.body.as_mut() else {
+            return std::task::Poll::Ready(None);
+        };
+        let next = body.poll_next_unpin(cx);
+        self.drain = true;
+        if let std::task::Poll::Ready(None | Some(Err(_))) = &next {
+            self.body = None;
+        }
+        next
+    }
+}
+
+impl Drop for DrainOnDrop {
+    fn drop(&mut self) {
+        let Some(mut body) = self.body.take().filter(|_| self.drain) else {
+            return;
+        };
+        let Ok(runtime) = tokio::runtime::Handle::try_current() else {
+            return;
+        };
+        runtime.spawn(tokio::time::timeout(DRAIN_TIME, async move {
+            let mut drained = 0;
+            while let Some(Ok(chunk)) = body.next().await {
+                drained += chunk.len();
+                if drained > DRAIN_BYTES {
+                    break;
+                }
+            }
+        }));
+    }
 }
 
 /// The limits every request is held to, whatever the model, as `GET /v1/audio/models` states
@@ -1527,6 +1604,102 @@ mod tests {
             .unwrap();
         assert_eq!(allowed.status(), StatusCode::OK);
         assert!(!allowed.bytes().await.unwrap().is_empty());
+    }
+
+    /// Send `head` and then `body_bytes` of upload as a client that reads nothing until it has
+    /// sent everything, as Python's `requests` and `http.client` do; then read the answer.
+    async fn upload_then_read(base: &str, head: &str, body_bytes: usize) -> String {
+        let host = base.trim_start_matches("http://");
+        let mut stream = tokio::net::TcpStream::connect(host).await.unwrap();
+        let head = head.replace("{host}", host);
+        stream.write_all(head.as_bytes()).await.unwrap();
+        let chunk = vec![b'x'; 64 * 1024];
+        let mut sent = 0;
+        while sent < body_bytes {
+            let n = chunk.len().min(body_bytes - sent);
+            stream
+                .write_all(&chunk[..n])
+                .await
+                .unwrap_or_else(|e| panic!("the server stopped reading after {sent} bytes: {e}"));
+            sent += n;
+        }
+        let mut answer = vec![0; 1024];
+        let read = stream
+            .read(&mut answer)
+            .await
+            .unwrap_or_else(|e| panic!("the answer was lost: {e}"));
+        String::from_utf8_lossy(&answer[..read]).into_owned()
+    }
+
+    fn upload_head(origin: Option<&str>, length: usize) -> String {
+        let origin = origin.map_or(String::new(), |o| format!("origin: {o}\r\n"));
+        format!(
+            "POST /v1/audio/transcriptions HTTP/1.1\r\nhost: {{host}}\r\n{origin}\
+             content-type: multipart/form-data; boundary=x\r\ncontent-length: {length}\r\n\r\n\
+             --x\r\nContent-Disposition: form-data; name=\"file\"; filename=\"a.wav\"\r\n\r\n"
+        )
+    }
+
+    /// Fails without the bounded drain: the server answers before reading the upload, closes,
+    /// and the client's writes or its read of the answer end in a reset.
+    #[tokio::test]
+    async fn a_refused_or_oversized_upload_gets_a_readable_answer() {
+        let (standins, _models, base) = server("gateway-drain", &[("tone", 10, &[])]).await;
+        let length = 20 * 1024 * 1024;
+        let head = upload_head(Some("http://evil.test"), length);
+        let answer = upload_then_read(&base, &head, length - 100).await;
+        assert!(answer.starts_with("HTTP/1.1 403"), "{answer}");
+        assert!(answer.contains("origin_not_allowed"), "{answer}");
+
+        let length = MAX_UPLOAD_BYTES + 5 * 1024 * 1024;
+        let answer = upload_then_read(&base, &upload_head(None, length), length - 100).await;
+        assert!(answer.starts_with("HTTP/1.1 413"), "{answer}");
+        assert!(standins.pids("tone").is_empty(), "a worker started");
+    }
+
+    /// A client that says it waits for `100 Continue` is answered at once and never asked
+    /// for the upload it would be refused.
+    #[tokio::test]
+    async fn a_refused_upload_that_waits_to_continue_is_not_asked_for() {
+        let (_standins, _models, base) = server("gateway-continue", &[("tone", 10, &[])]).await;
+        let host = base.trim_start_matches("http://");
+        let mut stream = tokio::net::TcpStream::connect(host).await.unwrap();
+        let head = upload_head(Some("http://evil.test"), 20 * 1024 * 1024)
+            .replace("{host}", host)
+            .replacen("\r\n\r\n", "\r\nexpect: 100-continue\r\n\r\n", 1);
+        let head = &head[..head.find("\r\n\r\n").unwrap() + 4];
+        stream.write_all(head.as_bytes()).await.unwrap();
+        let mut answer = vec![0; 1024];
+        let read = tokio::time::timeout(Duration::from_secs(5), stream.read(&mut answer))
+            .await
+            .unwrap()
+            .unwrap();
+        let answer = String::from_utf8_lossy(&answer[..read]);
+        assert!(answer.starts_with("HTTP/1.1 403"), "{answer}");
+    }
+
+    /// A client that stops sending, or never stops, holds the connection for a bounded time.
+    #[tokio::test]
+    async fn a_refused_upload_is_drained_for_a_bounded_time_only() {
+        let (_standins, _models, base) = server("gateway-hostile", &[("tone", 10, &[])]).await;
+        let host = base.trim_start_matches("http://");
+        let mut stream = tokio::net::TcpStream::connect(host).await.unwrap();
+        let head = upload_head(Some("http://evil.test"), 1 << 30).replace("{host}", host);
+        stream.write_all(head.as_bytes()).await.unwrap();
+        let asked = Instant::now();
+        // Read the answer, then wait for the server to close; send nothing more.
+        let mut answer = Vec::new();
+        let ended = tokio::time::timeout(
+            DRAIN_TIME + Duration::from_secs(3),
+            stream.read_to_end(&mut answer),
+        )
+        .await;
+        assert!(
+            ended.is_ok(),
+            "the connection was held past the drain's bound"
+        );
+        assert!(asked.elapsed() >= DRAIN_TIME, "{:?}", asked.elapsed());
+        assert!(answer.starts_with(b"HTTP/1.1 403"));
     }
 
     #[tokio::test]
