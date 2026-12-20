@@ -18,7 +18,9 @@ the `samples/jfk.wav` clip shipped by github.com/ggml-org/whisper.cpp. Fixture
 Fixtures `fixtures/thoma_sample.wav` and `fixtures/thoma_consent.wav`, the sample and consent
 statement a stored voice is made from: synthetic speech made with Indic Parler-TTS
 (ai4bharat/indic-parler-tts, Apache-2.0) in its preset voice "Thoma", from `THOMA_SAMPLE_TEXT`
-and `THOMA_CONSENT_TEXT` below, resampled to 16 kHz mono. No person's voice is cloned.
+and `THOMA_CONSENT_TEXT` below, resampled to 16 kHz mono; `mary_sample.wav` and
+`mary_consent.wav` likewise, in the preset voice "Mary", from `MARY_SAMPLE_TEXT` and
+`THOMA_CONSENT_TEXT`. No person's voice is cloned.
 """
 
 import array
@@ -873,6 +875,10 @@ THOMA_SAMPLE_TEXT = (
 THOMA_CONSENT_TEXT = "I am the owner of this voice, and I consent to it being used to create a synthetic voice."
 
 
+MARY_SAMPLE_TEXT = (
+    "The library opens at nine, so I usually arrive a little early and read the newspaper on "
+    "the steps outside."
+)
 THOMA_CONSENT = ("consent.wav", (FIXTURES / "thoma_consent.wav").read_bytes())
 THOMA_SAMPLE = ("sample.wav", (FIXTURES / "thoma_sample.wav").read_bytes())
 
@@ -1050,3 +1056,67 @@ def test_a_model_speaks_another_language_in_a_stored_voice(
         client.audio.speech.create(
             model=model, voice={"id": voice.id}, input=SENTENCES["hi"]
         )
+
+
+def pitch(pcm: bytes) -> float:
+    """Median fundamental frequency, in Hz, of the voiced parts of 24 kHz 16-bit mono `pcm`: by
+    autocorrelation over 40 ms frames, 60 to 400 Hz."""
+    import numpy as np
+
+    x = np.frombuffer(pcm[: len(pcm) // 2 * 2], "<i2").astype(np.float64) / 32768
+    rate = SPEECH_SAMPLE_RATE
+    n, lo, hi = int(0.04 * rate), rate // 400, rate // 60
+    loud = 0.5 * np.sqrt(np.mean(x**2))
+    found = []
+    for i in range(0, len(x) - n, n // 2):
+        frame = x[i : i + n] - x[i : i + n].mean()
+        if np.sqrt(np.mean(frame**2)) < loud:
+            continue
+        ac = np.correlate(frame, frame, "full")[n - 1 :]
+        lag = lo + int(np.argmax(ac[lo:hi]))
+        if ac[lag] > 0.5 * ac[0]:
+            found.append(rate / lag)
+    assert len(found) > 20, "too little voiced speech to measure"
+    return float(np.median(found))
+
+
+@pytest.mark.parametrize("model", CLONERS or [None])
+def test_a_stored_voice_is_its_speakers_own(
+    client: openai.OpenAI, model: str | None
+) -> None:
+    """Fails if the model speaks in any voice but the sample's: a lower and a higher speaker
+    (Thoma's sample about 157 Hz, Mary's about 235 Hz), each made with and without a
+    transcript (without is what OpenAI's client sends), must stay apart in Hindi."""
+    if model is None:
+        pytest.skip("no model under test clones voices")
+    heard = {}
+    for speaker, text in [("thoma", THOMA_SAMPLE_TEXT), ("mary", MARY_SAMPLE_TEXT)]:
+        consent = client.audio.voice_consents.create(
+            name=speaker,
+            language="en",
+            recording=(FIXTURES / f"{speaker}_consent.wav").open("rb"),
+        )
+        try:
+            for transcript in (True, False):
+                voice = client.audio.voices.create(
+                    name=speaker,
+                    consent=consent.id,
+                    audio_sample=(FIXTURES / f"{speaker}_sample.wav").open("rb"),
+                    extra_body={"transcript": text, "language": "en"}
+                    if transcript
+                    else None,
+                )
+                pcm = client.audio.speech.create(
+                    model=model,
+                    voice={"id": voice.id},
+                    input=SENTENCES["hi"],
+                    response_format="pcm",
+                    extra_body={"language": "hi"},
+                ).content
+                check_speech(pcm)
+                heard[speaker, transcript] = pitch(pcm)
+        finally:
+            client.audio.voice_consents.delete(consent.id)
+    print(f"median pitch, Hz: {heard}")
+    for transcript in (True, False):
+        assert heard["mary", transcript] > 1.2 * heard["thoma", transcript], heard
