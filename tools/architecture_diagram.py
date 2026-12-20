@@ -88,7 +88,7 @@ def L(id, x1, y1, x2, y2):
 # View 1: system map
 
 SYSTEM_MAP = dict(
-    key="map", name="1. System map", w=3480, h=2740,
+    key="map", name="1. System map", w=3480, h=2890,
     items=[
         T("h1", 40, 24, "System map: every component, grouped by the process it runs in", 28),
         T("h2", 40, 70, "Arrows point the way a request goes; for downloads and file reads or writes they point the way the data goes.", 18),
@@ -112,8 +112,8 @@ SYSTEM_MAP = dict(
         B("gateway", 80, 790, 2620, 180, "core",
           "Gateway (axum + tokio): HTTP, server-sent events (SSE), WebSocket; Origin and Host checks; API key check when hosted\n"
           "POST /v1/audio/transcriptions    multipart in; JSON, verbose JSON or SSE out\n"
-          "POST /v1/audio/speech    JSON in; audio bytes or SSE out\n"
-          "GET /v1/audio/models        GET /v1/audio/voices\n"
+          "POST /v1/audio/speech    JSON in; audio bytes or SSE out; a stored voice only under a stored consent\n"
+          "GET /v1/audio/models    GET, POST /v1/audio/voices    /v1/audio/voice_consents (create, list, read, rename, delete)\n"
           "WS /v1/realtime    live transcription, a subset of OpenAI's Realtime protocol"),
         B("audio", 80, 1100, 360, 140, "core", "Audio\ndecode, resample to\n16 kHz mono, chunk,\nencode output formats"),
         B("session", 560, 1100, 360, 140, "core", "Session manager\nstate of each\nrealtime WebSocket\nsession"),
@@ -132,13 +132,14 @@ SYSTEM_MAP = dict(
 
         B("remote", 560, 1920, 480, 150, "ext", "Remote upstream\na hosted VoxBridge, or any\nOpenAI-compatible speech server"),
         G("workers", 1160, 1900, 1570, 450, "worker", "Python worker processes (Python 3.12), one per heavy model", align="right"),
-        B("w_maya", 1190, 1960, 490, 300, "worker", "Worker process: Maya 2\ntext-to-speech, Indic languages\n\nMac: a small worker of\nours on mlx-audio\n\nLinux: Maya 2's upstream\nGPU server"),
+        B("w_maya", 1190, 1960, 490, 300, "worker", "Worker process: Maya 2\ntext-to-speech, Indic languages,\nspeaks in stored voices\n\nMac: a small worker of\nours on mlx-audio\n\nLinux: Maya 2's upstream\nGPU server"),
         B("w_qwen", 1700, 1960, 490, 300, "worker", "Worker process: Qwen3-TTS\ntext-to-speech, English,\nvoice design\n\nMac: a second mlx-audio\nserver running Qwen3-TTS\n\nLinux: Qwen3-TTS's upstream\nGPU server"),
         B("w_parler", 2210, 1960, 490, 300, "worker", "Worker process:\nIndic Parler-TTS\ntext-to-speech from a\nvoice description\n\nMac: small PyTorch worker\n\nLinux: PyTorch worker\non CUDA"),
         T("w_rule", 1190, 2280, "PyTorch and MLX never share a process. Unloading a model means ending its process:\nthe only reliable way its memory returns to the operating system.", 16),
 
-        G("disk", 40, 2480, 2700, 200, "ext", "Local disk"),
+        G("disk", 40, 2480, 2700, 350, "ext", "Local disk"),
         B("cache", 80, 2530, 2620, 110, "ext", "Local model cache\nweights pulled from Hugging Face at a pinned revision; never stored in the repository"),
+        B("vstore", 1500, 2680, 1200, 110, "ext", "Voice store (--data-dir), private to the user:\nconsent recordings, voice samples, audit log"),
 
         # clients -> gateway
         A("sdk", "gateway", "HTTP + SSE:\nOpenAI audio\nAPI calls", sp=460, at=(0, 645)),
@@ -170,6 +171,8 @@ SYSTEM_MAP = dict(
         A("wadapter", "workers", "loopback HTTP,\nbearer secret:\nPOST /v1/audio/\nspeech (JSON) ->\nstreamed PCM", sp=1450, at=(0, 1840)),
         A("supervisor", "workers", "OS: start / end\nworker process;\nsecret on stdin,\nport on stdout;\nloopback HTTP\nhealth check", sp=1840, at=(0, 1840)),
         A("cache", "native", "file read:\nONNX and GGML\nweight files", s="t", e="b", sp=300, at=(0, 2100)),
+        A("gateway", "vstore", "file read, write:\nconsents, voice\nsamples, audit\nlog", s="r", e="r",
+          sp=930, via=[(2820, 930), (2820, 2735)], at=(2820, 2250)),
         A("cache", "workers", "file read:\nmodel weights", s="t", e="b", sp=1950),
     ],
 )
@@ -223,14 +226,16 @@ LIFE_OF_A_REQUEST = dict(
         B("s_audio", C[3], S0 + 200, BW, 140, "core", "Audio\nencode the output\nformat"),
         B("s_super", C[3], S0 + 850, BW, 140, "core", "Worker supervisor"),
         B("s_lru", C[4], S0 + 850, BW, 140, "worker", "Least-recently-used\nworker process"),
+        B("s_voices", C[1], S0 + 850, BW, 140, "core", "Voice store\nstored voices, their\nconsents, audit log"),
         A("s_client", "s_gw", "1  HTTP POST\n/v1/audio/speech\nJSON: model, input,\nvoice, format", s="r", e="l", sf=0.75),
+        A("s_gw", "s_voices", "1b  stored voice:\nconsent checked,\nsample read,\nuse audited", s="b", e="t"),
         A("s_gw", "s_router", "2  in-process call:\nspeech request", s="r", e="l"),
         A("s_router", "s_registry", "3  in-process:\nmodel id ->\nmanifest", s="t", e="b"),
         A("s_router", "s_super", "4  ensure the\nworker is running", s="b", e="t", sf=0.9, ef=0.1),
         A("s_super", "s_lru", "5a  over budget? end\nthe least-recently-\nused worker process\n(OS signal)", s="r", e="l"),
         A("s_super", "s_worker", "5b  start the process,\nsecret on its stdin;\nit reports its port\non stdout; health\ncheck until healthy", s="t", e="b", sf=0.9, ef=0.1),
         A("s_router", "s_wadapter", "6  in-process call:\nworker URL + request", s="r", e="l"),
-        A("s_wadapter", "s_worker", "7  loopback HTTP POST\n/v1/audio/speech\n(JSON, bearer secret)", s="r", e="l", sf=0.75),
+        A("s_wadapter", "s_worker", "7  loopback HTTP POST\n/v1/audio/speech\n(JSON, bearer secret;\nany stored voice's\nsample inside)", s="r", e="l", sf=0.75),
         A("s_worker", "s_wadapter", "8  streamed PCM chunks\n(chunked HTTP body)", s="l", e="r", sf=0.25, dash=True),
         A("s_wadapter", "s_audio", "9  in-process:\nPCM chunk stream", s="t", e="b", dash=True),
         A("s_audio", "s_gw", "10  in-process: encoded audio chunks\nin the requested output format", s="t", e="t",

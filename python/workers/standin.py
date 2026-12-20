@@ -11,7 +11,9 @@ The core gives it its secret on standard input (see protocol.py). Each start app
 "<own pid> <child pid>" to the pid file. Its child stands for the one `uv run` starts: a process
 in the worker's group that must not outlive it. How each synthesis ended is appended to
 `<pid file>.events`: `finished`, or `stopped` when the reader went away, after a line
-`instructions <JSON>` with the request's `instructions`.
+`instructions <JSON>` with the request's `instructions` and a line `reference <JSON>`: `null`
+without a reference, else its PCM's length in bytes, its text and its language. A malformed
+reference is refused with 400, as the Maya 2 worker refuses it.
 
 Voices: `fail` answers 500 with a message naming a path, `reject` answers 400 `invalid_input`
 with one; any other voice speaks.
@@ -47,9 +49,17 @@ class Handler(protocol.Handler):
             return self.error(500, "/secret/path exploded")
         if request.get("voice") == "reject":
             return self.error(400, "/secret/path unspeakable", code="invalid_input")
+        try:
+            reference = protocol.reference(request)
+        except ValueError as e:
+            return self.error(400, str(e))
+        if reference is not None:
+            pcm, text, language = reference
+            reference = [len(pcm), text, language]
         self.event(
             f"instructions {json.dumps(request.get('instructions'), ensure_ascii=False)}"
         )
+        self.event(f"reference {json.dumps(reference, ensure_ascii=False)}")
         self.start_stream("audio/pcm")
         rate = self.args.sample_rate
         chunk = rate // 10

@@ -17,6 +17,7 @@ limits = [
     "Each voice is trained on some languages only (see the model card); other combinations are cross-lingual and may sound less native. No voice is trained on Assamese.",
     "English words inside Indic sentences vary by voice.",
     "One generation at a time.",
+    "Speaks in a stored voice (POST /v1/audio/voices) as well as its own: cloning is the model's, the consent each stored voice needs and the audit of its use are VoxBridge's. Maya Research advises a clean 3 to 10 s sample of one speaker; with the extension field `transcript` the model follows the sample itself, without it only the speaker's embedding.",
 ]
 
 # code: LICENSE in github.com/MayaResearch/maya2-native (Apache-2.0).
@@ -34,10 +35,21 @@ repository = "kyutai/moshiko-pytorch-bf16"
 revision = "2bfc9ae6e89079a5cc7ed2a68436010d91a3d289"
 license = "CC-BY-4.0"
 
-# The model also clones voices from reference audio. VoxBridge does not serve cloning yet (it
-# needs stored consent records), so the capability is left out.
+# Cloning reads a speaker embedding with SpeechBrain's ECAPA-TDNN, which mlx-audio's port otherwise
+# downloads at whatever revision is newest. Apache-2.0: the export's LICENSE file and card metadata
+# (Hugging Face, 2026-12-20).
+[[requires]]
+name = "speaker_encoder"
+repository = "aufklarer/SpeechBrain-ECAPA-VoxCeleb-20M-MLX"
+revision = "e749e6e08557f4a3ceb6ce3bf6f0b79efe592a77"
+license = "Apache-2.0"
+
+# Cloning from a sample, also into another language than the sample's, is the model's own (the
+# port's README, and measured 2026-12-20). VoxBridge serves it only in a stored voice whose consent
+# it holds; nothing in a request can hand the model audio directly.
 [capabilities]
 streaming = "native"
+voice_cloning = "native"
 
 # Worker: python/workers/maya2.py on mlx-audio 0.6.12. The Mimi codec is pinned at its own revision.
 [[backends]]
@@ -48,12 +60,17 @@ command = [
     "python", "workers/maya2.py",
     "--repository", "{repository}", "--revision", "{revision}",
     "--codec", "{codec.repository}", "--codec-revision", "{codec.revision}",
+    "--speaker-encoder", "{speaker_encoder.repository}", "--speaker-encoder-revision", "{speaker_encoder.revision}",
 ]
 quantization = "bf16"
 
 # Measured 2026-12-20 on an Apple M5 with 24 GB, full-precision (bf16) weights: one 8-second Hindi
 # sentence, voice Ahana, warm, streaming in 0.32 s chunks (python/scripts/tts_probe.py). Single
 # readings, not a benchmark.
+# In a stored voice (7 to 9 s samples, warm, 2026-12-20, load average 5 to 20 from other work): MLX's
+# peak 6.3 to 6.5 GB with the sample's transcript and 5.7 to 5.8 GB without, against 5.6 GB for a
+# named voice in the same run. First audio, medians of three runs of three: 1.6 s with the
+# transcript, 1.2 s without, 1.0 s in a named voice.
 [backends.measured]
 footprint_mb = 5950
 real_time_factor = 0.9

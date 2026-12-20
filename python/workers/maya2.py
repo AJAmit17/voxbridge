@@ -5,11 +5,16 @@ protocol.py describes: a secret on standard input, the port reported on standard
 secret on every request.
 
 - GET /health: 200 once the model is loaded and warmed up. The port opens only then.
-- POST /v1/audio/speech: JSON `input`, `voice`, `language` (default `en`),
+- POST /v1/audio/speech: JSON `input`, `voice` or `reference`, `language` (default `en`),
   `response_format` (`pcm` only). Streams 24 kHz 16-bit mono PCM as it is generated; when the
   client goes away, generation stops before the next chunk. A stream that reaches the length
   limit below ends without its terminating chunk, so the core reports a failure rather than
   serving cut-off speech as complete.
+
+  With `reference` (see protocol.py) it speaks in that voice instead of a named one: from the
+  sample and its transcript when there is one (the port's `icl_spk` conditioning), otherwise from
+  the sample's speaker embedding alone (`spk`). The sample is the request's own bytes, never a
+  path: the port would open a string as a file.
 
 It exits when its standard input reaches end of file (the core is gone) and on SIGTERM.
 
@@ -30,6 +35,7 @@ os.environ.setdefault("HF_HUB_DISABLE_PROGRESS_BARS", "1")
 import numpy as np
 import protocol
 from huggingface_hub import hf_hub_download
+from mlx_audio.codec.models.ecapa_tdnn.speaker import EcapaSpeakerEmbeddingExtractor
 from mlx_audio.codec.models.mimi.mimi import Mimi, mimi_202407
 from mlx_audio.tts.models.maya2.normalization import normalise_text
 from mlx_audio.tts.utils import load
@@ -90,8 +96,25 @@ def load_model(args: argparse.Namespace):
     codec.load_pytorch_weights(path, strict=True)
     codec.eval()
     model._codec = codec
-    # The first generation compiles kernels; do it before reporting ready.
-    for _ in model.generate("Ready.", lang_code="en", stream=True):
+    # Likewise the speaker encoder cloning uses (39.7 MiB), which the port fetches unpinned.
+    model._speaker_encoder = EcapaSpeakerEmbeddingExtractor.from_pretrained(
+        args.speaker_encoder, revision=args.speaker_encoder_revision
+    )
+    # The first generation compiles kernels; do it before reporting ready, once with a named voice
+    # and once in the voice it just produced, which runs the codec's encoder and the speaker
+    # encoder.
+    ready = [
+        np.asarray(c.audio)
+        for c in model.generate("Ready.", lang_code="en", stream=True)
+    ]
+    for _ in model.generate(
+        "Ready.",
+        lang_code="en",
+        ref_audio=np.concatenate(ready),
+        ref_text="Ready.",
+        ref_lang="en",
+        stream=True,
+    ):
         pass
     return model
 
@@ -125,6 +148,23 @@ class Handler(protocol.Handler):
             return self.error(400, "`input` must be text", code="invalid_input")
         if request.get("response_format", "pcm") != "pcm":
             return self.error(400, "only response_format pcm is supported")
+        try:
+            reference = protocol.reference(request)
+        except ValueError as e:
+            return self.error(400, str(e))
+        if reference is None:
+            speaker = {"voice": voice}
+        elif voice is not None:
+            return self.error(400, "`voice` and `reference` exclude each other")
+        else:
+            pcm, ref_text, ref_language = reference
+            speaker = {
+                "ref_audio": np.frombuffer(pcm, "<i2").astype(np.float32) / 32768,
+                "ref_text": ref_text,
+                "ref_lang": ref_language,
+                "conditioning": "icl_spk" if ref_text else "spk",
+            }
+            voice = "a stored voice"
 
         started = time.monotonic()
         try:
@@ -135,7 +175,7 @@ class Handler(protocol.Handler):
             return self.error(400, str(e), code=code)
         chunks = self.model.generate(
             text,
-            voice=voice,
+            **speaker,
             lang_code=language,
             stream=True,
             streaming_interval=STREAMING_INTERVAL,
@@ -198,6 +238,12 @@ def main() -> None:
     p.add_argument("--revision", required=True)
     p.add_argument("--codec", required=True, help="repository of the Mimi codec")
     p.add_argument("--codec-revision", required=True)
+    p.add_argument(
+        "--speaker-encoder",
+        required=True,
+        help="repository of the cloning speaker encoder",
+    )
+    p.add_argument("--speaker-encoder-revision", required=True)
     args = p.parse_args()
 
     secret = protocol.read_secret()

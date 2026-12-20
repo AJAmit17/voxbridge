@@ -9,8 +9,14 @@
   else gets 401. The secret never appears on a command line or in the environment.
 - A request the worker refuses because of its input is a 400 whose `error.code` is one of
   `REJECTIONS`. The core relays that code's fixed message, never the worker's own text.
+- A speech request may carry `reference`, a stored voice to speak in, sent only to a model whose
+  manifest declares `voice_cloning`, and only after the core has checked the voice's consent:
+  `{"audio": base64 of 16-bit mono PCM at 24 kHz, "text": ..., "language": ...}`. The audio is
+  in the request itself; a worker never reads the core's store and never opens a path it is sent.
 """
 
+import base64
+import binascii
 import hmac
 import json
 import os
@@ -29,7 +35,41 @@ READ_TIMEOUT_S = 10
 # A peer that stops reading the audio is dropped after this long. The core gives up on a stalled
 # client after 30 s and closes its connection, which ends a blocked write sooner.
 WRITE_TIMEOUT_S = 60
-MAX_BODY_BYTES = 64 * 1024
+# A speech request with a reference carries up to 30 s of 24 kHz 16-bit audio: 1.9 MB as base64.
+MAX_BODY_BYTES = 4 * 1024 * 1024
+REFERENCE_RATE = 24_000
+REFERENCE_SECONDS = (0.1, 30.0)
+
+
+class BadReference(ValueError):
+    """A `reference` not of the shape the core sends."""
+
+
+def reference(request: dict) -> tuple[bytes, str | None, str | None] | None:
+    """The request's `reference`: its PCM, transcript and language; `None` without one. Raises
+    `BadReference` for one that is not exactly the shape above."""
+    given = request.get("reference")
+    if given is None:
+        return None
+    if not isinstance(given, dict) or set(given) - {"audio", "text", "language"}:
+        raise BadReference(
+            "`reference` must be an object of `audio`, `text` and `language`"
+        )
+    audio, text, language = given.get("audio"), given.get("text"), given.get("language")
+    if not isinstance(audio, str):
+        raise BadReference("`reference.audio` must be base64 PCM")
+    try:
+        pcm = base64.b64decode(audio, validate=True)
+    except binascii.Error as e:
+        raise BadReference("`reference.audio` must be base64 PCM") from e
+    seconds = len(pcm) / 2 / REFERENCE_RATE
+    if len(pcm) % 2 or not REFERENCE_SECONDS[0] <= seconds <= REFERENCE_SECONDS[1]:
+        raise BadReference(f"`reference.audio` is {seconds:.2f} s of 16-bit PCM")
+    if not all(v is None or isinstance(v, str) for v in (text, language)):
+        raise BadReference("`reference.text` and `reference.language` must be text")
+    if (text is None) != (language is None):
+        raise BadReference("`reference.text` and `reference.language` come together")
+    return pcm, text, language
 
 
 def read_secret() -> bytes:

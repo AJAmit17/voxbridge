@@ -13,6 +13,7 @@ mod standin;
 pub mod stt;
 pub mod supervisor;
 pub mod vad;
+pub mod voices;
 pub mod weights;
 pub mod whisper;
 pub mod worker;

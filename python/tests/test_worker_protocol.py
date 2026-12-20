@@ -1,7 +1,9 @@
 """The worker side of the launch protocol (workers/protocol.py), served in-process on one thread
 as the Maya 2 worker serves: no model, no core."""
 
+import base64
 import http.client
+import json
 import socket
 import sys
 import threading
@@ -73,7 +75,7 @@ def test_a_request_without_the_secret_is_refused(port: int, header: str) -> None
         ("+2", 400),
         ("1e3", 400),
         ("", 400),
-        ("70000", 413),
+        (str(protocol.MAX_BODY_BYTES + 1), 413),
         ("2", 200),
     ],
 )
@@ -104,3 +106,47 @@ def test_an_idle_connection_does_not_hold_a_single_threaded_worker(port: int) ->
         assert idle.recv(1) == b""
     finally:
         idle.close()
+
+
+def test_a_reference_without_the_secret_is_refused(port: int) -> None:
+    """A local process that knows the port cannot have a worker clone audio it sends."""
+    pcm = base64.b64encode(bytes(2 * protocol.REFERENCE_RATE)).decode()
+    body = json.dumps({"input": "hi", "reference": {"audio": pcm}}).encode()
+    assert post(port, f"Content-Length: {len(body)}\r\n", body) == 401
+
+
+def one_second() -> str:
+    return base64.b64encode(bytes(2 * protocol.REFERENCE_RATE)).decode()
+
+
+def test_a_reference_is_pcm_with_an_optional_transcript() -> None:
+    assert protocol.reference({"input": "hi"}) is None
+    pcm, text, language = protocol.reference(
+        {"reference": {"audio": one_second(), "text": "hello", "language": "en"}}
+    )
+    assert (len(pcm), text, language) == (2 * protocol.REFERENCE_RATE, "hello", "en")
+    assert protocol.reference({"reference": {"audio": one_second()}})[1:] == (
+        None,
+        None,
+    )
+
+
+@pytest.mark.parametrize(
+    "reference",
+    [
+        # A path, which mlx-audio would open: never anything but base64 PCM.
+        {"audio": "/etc/passwd"},
+        {"audio": "../../voices/voice_x/sample.wav"},
+        {"audio": ["a"]},
+        {"audio": "not base64!"},
+        {"audio": base64.b64encode(b"\0").decode()},
+        {"audio": base64.b64encode(bytes(2 * 24_000 * 31)).decode()},
+        {"audio": one_second(), "path": "/etc/passwd"},
+        {"audio": one_second(), "text": "hello"},
+        {"audio": one_second(), "text": 7, "language": "en"},
+        "/etc/passwd",
+    ],
+)
+def test_anything_else_is_refused(reference: object) -> None:
+    with pytest.raises(ValueError):
+        protocol.reference({"reference": reference})
