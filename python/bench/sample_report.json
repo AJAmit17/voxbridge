@@ -1,0 +1,554 @@
+{
+ "sample": "ILLUSTRATIVE SAMPLE: every number here is invented to show the shape of report.json. It is not a measurement of any model.",
+ "schema": 1,
+ "created": "2026-12-20T09:00:00+00:00",
+ "hardware": {
+  "machine": "Mac17,3",
+  "chip": "Apple M5",
+  "memory_gb": 24,
+  "os": "macOS 27.2.1 (26B131)"
+ },
+ "voxbridge": {
+  "commit": "0000000000000000000000000000000000000000",
+  "sources_commit": "0000000000000000000000000000000000000000",
+  "features": [
+   "metal"
+  ]
+ },
+ "normalization": {
+  "en": "Unicode NFC; delete zero-width space, zero-width non-joiner, zero-width joiner, word joiner, byte-order mark and soft hyphen; delete apostrophes (' and U+2019, U+02BC); every other punctuation, symbol and non-decimal number character (Unicode categories P*, S*, No; this includes the danda and double danda) becomes a space; decimal digits of any numeral system become ASCII 0-9; letters are lower-cased (only Latin letters have case here); whitespace runs collapse to one space; NFC again. Combining marks (vowel signs, virama, nukta, anusvara) are kept as written unless a language's own rule says otherwise. Utterances whose reference contains a digit are left out of the pool before selection, for every model alike. English: no spelling standardisation (British and American spellings differ), no contraction expansion.",
+  "hi": "Unicode NFC; delete zero-width space, zero-width non-joiner, zero-width joiner, word joiner, byte-order mark and soft hyphen; delete apostrophes (' and U+2019, U+02BC); every other punctuation, symbol and non-decimal number character (Unicode categories P*, S*, No; this includes the danda and double danda) becomes a space; decimal digits of any numeral system become ASCII 0-9; letters are lower-cased (only Latin letters have case here); whitespace runs collapse to one space; NFC again. Combining marks (vowel signs, virama, nukta, anusvara) are kept as written unless a language's own rule says otherwise. Utterances whose reference contains a digit are left out of the pool before selection, for every model alike. Hindi: the nukta is removed (ज़ and ज, फ़ and फ agree) and candrabindu becomes anusvara (हालाँकि and हालांकि agree): both pairs are accepted spellings of the same word, FLEURS' references use the first form and recognisers often write the second.",
+  "kn": "Unicode NFC; delete zero-width space, zero-width non-joiner, zero-width joiner, word joiner, byte-order mark and soft hyphen; delete apostrophes (' and U+2019, U+02BC); every other punctuation, symbol and non-decimal number character (Unicode categories P*, S*, No; this includes the danda and double danda) becomes a space; decimal digits of any numeral system become ASCII 0-9; letters are lower-cased (only Latin letters have case here); whitespace runs collapse to one space; NFC again. Combining marks (vowel signs, virama, nukta, anusvara) are kept as written unless a language's own rule says otherwise. Utterances whose reference contains a digit are left out of the pool before selection, for every model alike."
+ },
+ "datasets": [
+  {
+   "name": "google/fleurs",
+   "revision": "70bb2e84b976b7e960aa89f1c648e09c59f894dd",
+   "license": "CC-BY-4.0",
+   "split": "test",
+   "selection": "One recording per sentence (the first row for each sentence id in the split's TSV), sentences whose raw transcription contains no digit, ordered by the SHA-256 of the sentence id; the first 200 in that order, carried on past N until N of the chosen are no longer than the shortest `max_audio_seconds` of the models in the run, so the subset every model can take still holds N. The same sentence ids are therefore chosen across languages where they pass the digit filter.",
+   "languages": {
+    "hi": {
+     "pool": 222,
+     "with_digits": 43,
+     "selected": 200
+    },
+    "kn": {
+     "pool": 273,
+     "with_digits": 71,
+     "selected": 200
+    },
+    "en": {
+     "pool": 281,
+     "with_digits": 69,
+     "selected": 10
+    }
+   }
+  }
+ ],
+ "models": [
+  {
+   "id": "whisper-tiny",
+   "class": "default",
+   "tasks": [
+    "stt"
+   ],
+   "repository": "ggerganov/whisper.cpp",
+   "revision": "5359861c739e955e79d9a303bcbc70fb988958b1",
+   "revision_source": "manifest file",
+   "backends": [
+    {
+     "platform": "macos-arm64",
+     "runtime": "whisper.cpp",
+     "quantization": "f16"
+    }
+   ],
+   "max_audio_seconds": null,
+   "license": {
+    "code": "MIT",
+    "weights": "MIT",
+    "gated": false
+   }
+  },
+  {
+   "id": "indic-conformer-600m",
+   "class": "experimental",
+   "tasks": [
+    "stt"
+   ],
+   "repository": "ai4bharat/indic-conformer-600m-multilingual",
+   "revision": "2a77d305038dfc502fd9464e7d028b90381976cb",
+   "revision_source": "manifest file",
+   "backends": [
+    {
+     "platform": "macos-arm64",
+     "runtime": "onnxruntime",
+     "quantization": "f32"
+    }
+   ],
+   "max_audio_seconds": 30,
+   "license": {
+    "code": "MIT",
+    "weights": "MIT",
+    "gated": true
+   }
+  },
+  {
+   "id": "maya2-native",
+   "class": "default",
+   "tasks": [
+    "tts"
+   ],
+   "repository": "maya-research/maya2-native",
+   "revision": "87a83efdd6551e038246b6b37836a6264713eec3",
+   "revision_source": "manifest file",
+   "backends": [
+    {
+     "platform": "macos-arm64",
+     "runtime": "worker",
+     "quantization": "bf16"
+    }
+   ],
+   "max_audio_seconds": null,
+   "license": {
+    "code": "Apache-2.0",
+    "weights": "Apache-2.0",
+    "gated": false
+   }
+  }
+ ],
+ "stt": [
+  {
+   "model": "whisper-tiny",
+   "model_revision": "5359861c739e955e79d9a303bcbc70fb988958b1",
+   "dataset": "google/fleurs",
+   "dataset_revision": "70bb2e84b976b7e960aa89f1c648e09c59f894dd",
+   "split": "test",
+   "language": "hi",
+   "utterances": 200,
+   "excluded": 0,
+   "failed": 0,
+   "missing": 0,
+   "subset": "all",
+   "wer": 0.4617,
+   "wer_ci": [
+    0.4358,
+    0.4908
+   ],
+   "cer": 0.4578,
+   "cer_ci": [
+    0.4319,
+    0.4872
+   ],
+   "wer_raw": 0.4617,
+   "cer_raw": 0.4578,
+   "foreign_script_rate": 0.0,
+   "real_time_factor": 0.0396,
+   "real_time_factor_ci": [
+    0.0389,
+    0.0404
+   ],
+   "audio_seconds": 2912.1,
+   "load_average": 1.4,
+   "too_small_to_rank": false
+  },
+  {
+   "model": "whisper-tiny",
+   "model_revision": "5359861c739e955e79d9a303bcbc70fb988958b1",
+   "dataset": "google/fleurs",
+   "dataset_revision": "70bb2e84b976b7e960aa89f1c648e09c59f894dd",
+   "split": "test",
+   "language": "hi",
+   "utterances": 196,
+   "excluded": 4,
+   "failed": 0,
+   "missing": 0,
+   "subset": "common",
+   "wer": 0.4609,
+   "wer_ci": [
+    0.4345,
+    0.4881
+   ],
+   "cer": 0.4573,
+   "cer_ci": [
+    0.4286,
+    0.486
+   ],
+   "wer_raw": 0.4609,
+   "cer_raw": 0.4573,
+   "foreign_script_rate": 0.0,
+   "real_time_factor": 0.0396,
+   "real_time_factor_ci": [
+    0.0389,
+    0.0404
+   ],
+   "audio_seconds": 2780.1,
+   "load_average": 1.4,
+   "too_small_to_rank": true
+  },
+  {
+   "model": "indic-conformer-600m",
+   "model_revision": "2a77d305038dfc502fd9464e7d028b90381976cb",
+   "dataset": "google/fleurs",
+   "dataset_revision": "70bb2e84b976b7e960aa89f1c648e09c59f894dd",
+   "split": "test",
+   "language": "hi",
+   "utterances": 196,
+   "excluded": 4,
+   "failed": 0,
+   "missing": 0,
+   "subset": "all",
+   "wer": 0.1233,
+   "wer_ci": [
+    0.1046,
+    0.1437
+   ],
+   "cer": 0.1231,
+   "cer_ci": [
+    0.103,
+    0.1445
+   ],
+   "wer_raw": 0.1233,
+   "cer_raw": 0.1231,
+   "foreign_script_rate": 0.0,
+   "real_time_factor": 0.0201,
+   "real_time_factor_ci": [
+    0.0198,
+    0.0205
+   ],
+   "audio_seconds": 2780.1,
+   "load_average": 1.4,
+   "too_small_to_rank": true
+  },
+  {
+   "model": "indic-conformer-600m",
+   "model_revision": "2a77d305038dfc502fd9464e7d028b90381976cb",
+   "dataset": "google/fleurs",
+   "dataset_revision": "70bb2e84b976b7e960aa89f1c648e09c59f894dd",
+   "split": "test",
+   "language": "hi",
+   "utterances": 196,
+   "excluded": 4,
+   "failed": 0,
+   "missing": 0,
+   "subset": "common",
+   "wer": 0.1233,
+   "wer_ci": [
+    0.1046,
+    0.1437
+   ],
+   "cer": 0.1231,
+   "cer_ci": [
+    0.103,
+    0.1445
+   ],
+   "wer_raw": 0.1233,
+   "cer_raw": 0.1231,
+   "foreign_script_rate": 0.0,
+   "real_time_factor": 0.0201,
+   "real_time_factor_ci": [
+    0.0198,
+    0.0205
+   ],
+   "audio_seconds": 2780.1,
+   "load_average": 1.4,
+   "too_small_to_rank": true
+  },
+  {
+   "model": "whisper-tiny",
+   "model_revision": "5359861c739e955e79d9a303bcbc70fb988958b1",
+   "dataset": "google/fleurs",
+   "dataset_revision": "70bb2e84b976b7e960aa89f1c648e09c59f894dd",
+   "split": "test",
+   "language": "kn",
+   "utterances": 200,
+   "excluded": 0,
+   "failed": 1,
+   "missing": 0,
+   "subset": "all",
+   "wer": 0.4808,
+   "wer_ci": [
+    0.4525,
+    0.5067
+   ],
+   "cer": 0.4802,
+   "cer_ci": [
+    0.451,
+    0.506
+   ],
+   "wer_raw": 0.4808,
+   "cer_raw": 0.4802,
+   "foreign_script_rate": 0.0,
+   "real_time_factor": 0.0398,
+   "real_time_factor_ci": [
+    0.0391,
+    0.0406
+   ],
+   "audio_seconds": 3045.4,
+   "load_average": 1.4,
+   "too_small_to_rank": false
+  },
+  {
+   "model": "whisper-tiny",
+   "model_revision": "5359861c739e955e79d9a303bcbc70fb988958b1",
+   "dataset": "google/fleurs",
+   "dataset_revision": "70bb2e84b976b7e960aa89f1c648e09c59f894dd",
+   "split": "test",
+   "language": "kn",
+   "utterances": 196,
+   "excluded": 4,
+   "failed": 1,
+   "missing": 0,
+   "subset": "common",
+   "wer": 0.483,
+   "wer_ci": [
+    0.4566,
+    0.5111
+   ],
+   "cer": 0.4824,
+   "cer_ci": [
+    0.4556,
+    0.5106
+   ],
+   "wer_raw": 0.483,
+   "cer_raw": 0.4824,
+   "foreign_script_rate": 0.0,
+   "real_time_factor": 0.0398,
+   "real_time_factor_ci": [
+    0.039,
+    0.0405
+   ],
+   "audio_seconds": 2913.4,
+   "load_average": 1.4,
+   "too_small_to_rank": true
+  },
+  {
+   "model": "indic-conformer-600m",
+   "model_revision": "2a77d305038dfc502fd9464e7d028b90381976cb",
+   "dataset": "google/fleurs",
+   "dataset_revision": "70bb2e84b976b7e960aa89f1c648e09c59f894dd",
+   "split": "test",
+   "language": "kn",
+   "utterances": 196,
+   "excluded": 4,
+   "failed": 0,
+   "missing": 0,
+   "subset": "all",
+   "wer": 0.1097,
+   "wer_ci": [
+    0.0918,
+    0.1284
+   ],
+   "cer": 0.1103,
+   "cer_ci": [
+    0.0914,
+    0.1295
+   ],
+   "wer_raw": 0.1097,
+   "cer_raw": 0.1103,
+   "foreign_script_rate": 0.0,
+   "real_time_factor": 0.0201,
+   "real_time_factor_ci": [
+    0.0197,
+    0.0204
+   ],
+   "audio_seconds": 2937.4,
+   "load_average": 1.4,
+   "too_small_to_rank": true
+  },
+  {
+   "model": "indic-conformer-600m",
+   "model_revision": "2a77d305038dfc502fd9464e7d028b90381976cb",
+   "dataset": "google/fleurs",
+   "dataset_revision": "70bb2e84b976b7e960aa89f1c648e09c59f894dd",
+   "split": "test",
+   "language": "kn",
+   "utterances": 196,
+   "excluded": 4,
+   "failed": 0,
+   "missing": 0,
+   "subset": "common",
+   "wer": 0.1097,
+   "wer_ci": [
+    0.0918,
+    0.1284
+   ],
+   "cer": 0.1103,
+   "cer_ci": [
+    0.0914,
+    0.1295
+   ],
+   "wer_raw": 0.1097,
+   "cer_raw": 0.1103,
+   "foreign_script_rate": 0.0,
+   "real_time_factor": 0.0201,
+   "real_time_factor_ci": [
+    0.0197,
+    0.0204
+   ],
+   "audio_seconds": 2937.4,
+   "load_average": 1.4,
+   "too_small_to_rank": true
+  },
+  {
+   "model": "whisper-tiny",
+   "model_revision": "5359861c739e955e79d9a303bcbc70fb988958b1",
+   "dataset": "google/fleurs",
+   "dataset_revision": "70bb2e84b976b7e960aa89f1c648e09c59f894dd",
+   "split": "test",
+   "language": "en",
+   "utterances": 10,
+   "excluded": 0,
+   "failed": 0,
+   "missing": 0,
+   "subset": "all",
+   "wer": 0.5167,
+   "wer_ci": [
+    0.4667,
+    0.5667
+   ],
+   "cer": 0.5273,
+   "cer_ci": [
+    0.4636,
+    0.5955
+   ],
+   "wer_raw": 0.5167,
+   "cer_raw": 0.5273,
+   "foreign_script_rate": 0.0,
+   "real_time_factor": 0.0417,
+   "real_time_factor_ci": [
+    0.0395,
+    0.0436
+   ],
+   "audio_seconds": 146.5,
+   "load_average": 1.4,
+   "too_small_to_rank": true
+  }
+ ],
+ "tts": [
+  {
+   "model": "maya2-native",
+   "model_revision": "87a83efdd6551e038246b6b37836a6264713eec3",
+   "language": "hi",
+   "voice": "Ahana",
+   "utterances": 200,
+   "failed": 0,
+   "missing": 0,
+   "text_source": "google/fleurs test references",
+   "dataset_revision": "70bb2e84b976b7e960aa89f1c648e09c59f894dd",
+   "time_to_first_audio_ms": {
+    "p50": 433,
+    "p95": 582
+   },
+   "real_time_factor": 0.9008,
+   "real_time_factor_ci": [
+    0.8922,
+    0.9092
+   ],
+   "audio_seconds": 1585.2,
+   "load_average": 1.4,
+   "round_trip_model": "whisper-tiny",
+   "round_trip_model_revision": "5359861c739e955e79d9a303bcbc70fb988958b1",
+   "round_trip_utterances": 200,
+   "round_trip_wer": 0.1933,
+   "round_trip_wer_ci": [
+    0.1733,
+    0.2133
+   ],
+   "round_trip_cer": 0.1928,
+   "round_trip_cer_ci": [
+    0.1703,
+    0.2147
+   ],
+   "too_small_to_rank": false
+  },
+  {
+   "model": "maya2-native",
+   "model_revision": "87a83efdd6551e038246b6b37836a6264713eec3",
+   "language": "kn",
+   "voice": "Ahana",
+   "utterances": 10,
+   "failed": 0,
+   "missing": 190,
+   "text_source": "google/fleurs test references",
+   "dataset_revision": "70bb2e84b976b7e960aa89f1c648e09c59f894dd",
+   "time_to_first_audio_ms": {
+    "p50": 433,
+    "p95": 567
+   },
+   "real_time_factor": 0.9246,
+   "real_time_factor_ci": [
+    0.893,
+    0.9535
+   ],
+   "audio_seconds": 70.8,
+   "load_average": 1.4,
+   "round_trip_model": "whisper-tiny",
+   "round_trip_model_revision": "5359861c739e955e79d9a303bcbc70fb988958b1",
+   "round_trip_utterances": 10,
+   "round_trip_wer": 0.2833,
+   "round_trip_wer_ci": [
+    0.15,
+    0.4333
+   ],
+   "round_trip_cer": 0.2792,
+   "round_trip_cer_ci": [
+    0.1375,
+    0.4375
+   ],
+   "too_small_to_rank": true
+  }
+ ],
+ "memory": [
+  {
+   "model": "whisper-tiny",
+   "idle_mb": 12,
+   "loaded_mb": 190,
+   "peak_mb": 230,
+   "load_seconds": 0.4,
+   "processes": 1,
+   "sessions": 1
+  },
+  {
+   "model": "indic-conformer-600m",
+   "idle_mb": 12,
+   "loaded_mb": 2400,
+   "peak_mb": 2600,
+   "load_seconds": 3.1,
+   "processes": 1,
+   "sessions": 1
+  },
+  {
+   "model": "maya2-native",
+   "idle_mb": 12,
+   "loaded_mb": 5900,
+   "peak_mb": 6300,
+   "load_seconds": 25.0,
+   "processes": 3,
+   "sessions": 1
+  }
+ ],
+ "memory_method": "Read from the operating system, outside the server: on macOS the physical footprint (proc_pid_rusage), which counts Metal buffers that resident size misses; on Linux resident size. Summed over the server process and its children (workers). idle: a freshly started server with nothing loaded; loaded: after the warm-up requests; peak: the sum of each process's lifetime peak at the end of the model's run.",
+ "conditions": {
+  "load_average_start": 1.2,
+  "load_average_end": 1.5,
+  "attached": false
+ },
+ "failures": [
+  {
+   "task": "stt",
+   "model": "whisper-tiny",
+   "dataset": "google/fleurs",
+   "language": "kn",
+   "voice": null,
+   "utterance": "kn7",
+   "error": "HTTP 500: an illustrative failure"
+  }
+ ],
+ "skipped": [
+  {
+   "model": "whisper-large-v3-turbo",
+   "reason": "left out of this illustrative sample"
+  }
+ ]
+}
