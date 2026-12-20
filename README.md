@@ -28,7 +28,7 @@ VOXBRIDGE_STT_MODELS=whisper-tiny,whisper-large-v3-turbo tools/linux-check.sh
 
 x86-64 and NVIDIA GPUs have not been checked yet.
 
-The server image runs `voxbridge serve` with the repository's manifests, listening on port 8000. The server has no authentication, so these commands publish it on this machine's loopback only; publishing it more widely is the operator's deliberate choice. Weights download into the `/data` volume at first use:
+The server image runs `voxbridge serve` with the repository's manifests, listening on port 8000. The server has no authentication, so these commands publish it on this machine's loopback only; publishing it more widely is the operator's deliberate choice. Bound beyond loopback, as inside the container, the server accepts any host name, so the check that stops a DNS-rebinding web page no longer applies: such a page could read the server's lists, including the names of stored consents and voices. Keep the published port on loopback. Weights download into the `/data` volume at first use:
 
 ```sh
 docker build -t voxbridge .
@@ -57,7 +57,14 @@ voice = client.audio.voices.create(name="Asha", consent=consent.id, audio_sample
 client.audio.speech.create(model="maya2-native", voice={"id": voice.id}, input="नमस्ते", extra_body={"language": "hi"})
 ```
 
-VoxBridge keeps the consent recording as evidence; it does not check what it says or that it is the sample's speaker. Recordings live under `--data-dir` (by default `~/Library/Application Support/VoxBridge` on macOS, `~/.local/share/voxbridge` elsewhere), readable by your user only, with `audit.log` beside them: one line per consent and voice made or deleted and per synthesis in a stored voice, holding ids, model and time. Deleting a consent deletes every voice made under it, and refuses every request in those voices from then on, including one already waiting for the model; a synthesis already streaming finishes.
+What VoxBridge checks, and what it does not:
+
+- **A consent recording is kept as evidence, and checked only for speech.** Both it and the sample must hold speech that Silero finds (at least 1 s in a consent, 2 s in a sample); a tone, noise or silence is refused. VoxBridge does not check that the consent recording says a consent statement, nor that its speaker is the sample's. Where no voice activity detector can be loaded, consents and voices cannot be made at all.
+- **Anyone who can reach the server can use the stored voices.** The server has no authentication: any process or user on this machine that can reach its port can make consents and speak in stored voices. The data directory and its files are readable by your user only (0700, 0600), which keeps the recordings from being read, not the voices from being used.
+- **To revoke, delete the consent.** Deleting a consent deletes every voice made under it and refuses every request in those voices from then on, including one already waiting for the model; a synthesis already streaming finishes. Deleting a voice alone leaves its consent, which can still authorise new voices.
+- **Every change is audited.** `audit.log` in the data directory gets one line per consent and voice made or deleted and per synthesis in a stored voice: ids, model and time, never audio, names or text. A creation or synthesis whose line cannot be written does not happen; a deletion happens anyway, and the failure is logged, so revoking never depends on the log.
+
+Recordings live under `--data-dir`: by default `~/Library/Application Support/VoxBridge` on macOS and `~/.local/share/voxbridge` elsewhere. It must be a real directory, not a symbolic link, owned by the user running the server; one server at a time may use it, and a second refuses to start. On macOS VoxBridge excludes it from Time Machine, but a backup made before, and APFS local snapshots of the volume, still hold what was there when they were taken: a deleted recording can survive in them until they expire.
 
 ## The Lab
 

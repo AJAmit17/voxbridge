@@ -439,8 +439,8 @@ fn full(kind: &str) -> ApiError {
 }
 
 /// `POST /v1/audio/voice_consents`, multipart: `name`, `language` (BCP 47) and `recording`, the
-/// speaker reading a consent statement. VoxBridge keeps the recording as evidence; it does not
-/// check what it says.
+/// speaker reading a consent statement. VoxBridge keeps the recording as evidence and checks only
+/// that it holds speech: not what it says, nor whose voice it is.
 async fn create_consent(
     Extension(voices): Extension<Arc<Voices>>,
     Extension(detectors): Extension<Detectors>,
@@ -573,7 +573,8 @@ async fn rename_consent(
 }
 
 /// `DELETE /v1/audio/voice_consents/{id}`: the consent, its recording, and every voice made
-/// under it, with their samples.
+/// under it, with their samples. This is how consent is revoked. Its audit lines are written if
+/// they can be; a deletion never fails for want of them.
 async fn delete_consent(
     Extension(voices): Extension<Arc<Voices>>,
     Path(id): Path<String>,
@@ -677,7 +678,7 @@ async fn create_voice(
 }
 
 /// `DELETE /v1/audio/voices/{id}`: the voice and its sample. Its consent stays, as OpenAI's
-/// does; deleting the consent deletes its voices too.
+/// does, and can still authorise new voices; deleting the consent deletes its voices too.
 async fn delete_voice(
     Extension(voices): Extension<Arc<Voices>>,
     Path(id): Path<String>,

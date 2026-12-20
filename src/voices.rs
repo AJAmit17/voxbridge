@@ -2,8 +2,11 @@
 //!
 //! The shapes follow OpenAI's: a **consent** is a recording of the speaker reading a consent
 //! statement, with a label and the statement's language; a **voice** is a sample of the same
-//! speaker, made under one consent. A speech request names a voice by its id. Voice recordings
-//! are biometric data, so:
+//! speaker, made under one consent. A speech request names a voice by its id. The gateway keeps
+//! only recordings in which the voice activity detector finds speech; nothing checks what a
+//! consent says or that its speaker is the sample's. The server has no authentication, so the
+//! file modes below keep the recordings from being read by other users, not the voices from
+//! being used by anyone who can reach the server. Voice recordings are biometric data, so:
 //!
 //! - every identifier is chosen here (`cons_` or `voice_` and 32 hex digits: 16 of the creation
 //!   time in nanoseconds, strictly increasing, then 16 random), so ids sort in creation order and
