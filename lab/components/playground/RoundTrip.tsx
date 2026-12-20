@@ -7,11 +7,11 @@ import { inputWav, playback, toInputRate } from "@/lib/browser-audio";
 import { transcribe, type Transcript } from "@/lib/client";
 import { speechProblems, transcriptionProblems } from "@/lib/constraints";
 import { formatMs, formatPercent, formatRtf } from "@/lib/format";
-import { anyLanguages, defaultSpeaker, defaultTranscriber, type Model } from "@/lib/models";
+import { anyLanguages, defaultSpeaker, defaultTranscriber, type Model, type ServerLimits } from "@/lib/models";
 import { SAMPLES } from "@/lib/samples";
 import { align, charErrorRate, words, wordErrorRate } from "@/lib/text";
 
-import { Metric, PhaseLabel, StartingNotice, type Phase } from "./parts";
+import { afterLoading, LoadingMetric, Metric, PhaseLabel, StartingNotice, TimingNote, type Phase } from "./parts";
 import { LanguageSelect, ModelOption } from "./pickers";
 import { nextKey, SpeechCard, SpeechText, speakRun, type SpeechRun } from "./TextToSpeech";
 
@@ -68,7 +68,8 @@ function HeardCard({ heard, said, language, durationS }: { heard: Heard; said: s
   const { phase, result } = heard;
   const wer = result ? wordErrorRate(said, result.text) : null;
   const cer = result ? charErrorRate(said, result.text) : null;
-  const rtf = result && durationS ? result.elapsedMs / 1000 / durationS : null;
+  const took = afterLoading(result?.elapsedMs, result?.loadMs);
+  const rtf = took !== null && durationS ? took / 1000 / durationS : null;
   return (
     <article className="result" data-state={phase.kind} data-testid={`heard-${heard.model}`} aria-label={`What ${heard.model} heard`}>
       <div className="result-head">
@@ -105,19 +106,18 @@ function HeardCard({ heard, said, language, durationS }: { heard: Heard; said: s
           <dl className="metrics">
             <Metric label="Word errors" value={formatPercent(wer)} title="Word error rate of this one clip, after lower-casing and dropping punctuation. Not a benchmark." />
             <Metric label="Char errors" value={formatPercent(cer)} title="Character error rate of this one clip. Not a benchmark." />
-            <Metric label="Took" value={formatMs(result.elapsedMs)} />
+            <LoadingMetric loadMs={result.loadMs} />
+            <Metric label="Took" value={formatMs(took)} />
             <Metric label="Real-time factor" value={formatRtf(rtf)} />
           </dl>
-          {heard.cold && (
-        <p className="footnote">The model was not in memory when this was sent, so these times include loading it.</p>
-      )}
+          <TimingNote cold={heard.cold} loadMs={result.loadMs} />
         </>
       )}
     </article>
   );
 }
 
-export function RoundTrip({ models }: { models: Model[] }) {
+export function RoundTrip({ models, limits }: { models: Model[]; limits: ServerLimits }) {
   const tts = models.filter((m) => m.tasks.includes("tts") && m.available);
   const stt = models.filter((m) => m.tasks.includes("stt"));
   const [text, setText] = useState(SAMPLES[1].text);
@@ -138,9 +138,9 @@ export function RoundTrip({ models }: { models: Model[] }) {
 
   const [speakerModelId, voice] = speaker.split("\u0000");
   const speakerModel = tts.find((m) => m.id === speakerModelId);
-  const speakProblems = speakerModel ? speechProblems(speakerModel, voice, language || null, text) : ["Choose a voice."];
+  const speakProblems = speakerModel ? speechProblems(speakerModel, voice, language || null, text, limits) : ["Choose a voice."];
   const chosen = stt.filter((m) => listeners.includes(m.id) && m.available);
-  const listenReady = chosen.filter((m) => transcriptionProblems(m, language || null, null).length === 0);
+  const listenReady = chosen.filter((m) => transcriptionProblems(m, language || null, null, limits).length === 0);
 
   async function run() {
     if (running || speakProblems.length || listenReady.length === 0 || !speakerModel) return;
@@ -161,7 +161,7 @@ export function RoundTrip({ models }: { models: Model[] }) {
     };
     setSpeech(first);
     setHeard(chosen.map((m) => ({ model: m.id, phase: { kind: "queued" }, cold: !m.loaded })));
-    const spoken = await speakRun(first, { input: text, language: lang, live: true, signal: controller.signal }, (change) =>
+    const spoken = await speakRun(first, { input: text, language: lang, instructions: null, live: true, signal: controller.signal }, (change) =>
       setSpeech((s) => (s ? { ...s, ...change } : s)),
     );
     if (!spoken || spoken.samples.length === 0) {
@@ -177,7 +177,7 @@ export function RoundTrip({ models }: { models: Model[] }) {
       setHeard((hs) => hs.map((h) => (h.model === model ? { ...h, ...change } : h)));
     for (const m of chosen) {
       if (controller.signal.aborted) break;
-      const reasons = transcriptionProblems(m, lang, { durationS, sizeBytes: wav.size });
+      const reasons = transcriptionProblems(m, lang, { durationS, sizeBytes: wav.size }, limits);
       if (reasons.length) {
         update(m.id, { phase: { kind: "skipped", reasons } });
         continue;
@@ -215,6 +215,7 @@ export function RoundTrip({ models }: { models: Model[] }) {
       <div className="controls">
         <SpeechText
           id="rt-text"
+          limits={limits}
           text={text}
           language={language}
           onText={setText}
@@ -251,7 +252,7 @@ export function RoundTrip({ models }: { models: Model[] }) {
                 model={m}
                 checked={listeners.includes(m.id)}
                 onChange={(on) => setListeners((s) => (on ? [...s, m.id] : s.filter((id) => id !== m.id)))}
-                problems={transcriptionProblems(m, language || null, null)}
+                problems={transcriptionProblems(m, language || null, null, limits)}
               />
             ))}
           </div>

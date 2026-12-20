@@ -1,6 +1,15 @@
 import { describe, expect, it } from "vitest";
 
-import { anyLanguages, defaultSpeaker, defaultTranscriber, languageName, parseModelList, sharedLanguages } from "./models";
+import {
+  anyLanguages,
+  DEFAULT_LIMITS,
+  defaultSpeaker,
+  defaultTranscriber,
+  languageName,
+  parseModelList,
+  parseServerLimits,
+  sharedLanguages,
+} from "./models";
 
 describe("parseModelList", () => {
   it("reads the listing leniently", () => {
@@ -23,6 +32,40 @@ describe("parseModelList", () => {
     expect(m.requires[0].license).toBe("CC-BY-4.0");
     expect(m.available).toBe(true);
     expect(m.max_audio_seconds).toBeNull();
+  });
+
+  it("reads the pinned weights and what a transcription needs", () => {
+    const [conformer] = parseModelList({
+      data: [
+        {
+          id: "indic-conformer-600m",
+          repository: "ai4bharat/indic-conformer-600m-multilingual",
+          revision: "2a77d305038dfc502fd9464e7d028b90381976cb",
+          tasks: ["stt"],
+          requires_language: true,
+          max_audio_seconds: 30,
+        },
+      ],
+    });
+    expect(conformer.repository).toBe("ai4bharat/indic-conformer-600m-multilingual");
+    expect(conformer.revision).toBe("2a77d305038dfc502fd9464e7d028b90381976cb");
+    expect(conformer.requires_language).toBe(true);
+    expect(conformer.max_audio_seconds).toBe(30);
+  });
+
+  it("reads an older server's listing as that server meant it", () => {
+    const [detects, needs, speaks] = parseModelList({
+      data: [
+        { id: "whisper", tasks: ["stt"], capabilities: { language_detection: "native" }, max_audio_seconds: null },
+        { id: "conformer", tasks: ["stt"], capabilities: {} },
+        { id: "maya", tasks: ["tts"] },
+      ],
+    });
+    expect([detects.requires_language, needs.requires_language, speaks.requires_language]).toEqual([false, true, false]);
+    // A null limit meant the server's own 30 minutes.
+    expect(detects.max_audio_seconds).toBe(1800);
+    expect(speaks.max_audio_seconds).toBeNull();
+    expect(detects.repository).toBeNull();
   });
 
   it("keeps the voice activity detector's task", () => {
@@ -97,5 +140,15 @@ describe("defaultSpeaker", () => {
   it("falls back to an experimental model when it is the only one", () => {
     const only = parseModelList({ data: [{ id: "x", tasks: ["tts"], voices: ["V"], class: "experimental" }] });
     expect(defaultSpeaker(only)?.id).toBe("x");
+  });
+});
+
+describe("parseServerLimits", () => {
+  it("takes the served limits, and the old ones for any the server leaves out", () => {
+    expect(parseServerLimits({ data: [] })).toEqual(DEFAULT_LIMITS);
+    const limits = parseServerLimits({ server_limits: { max_upload_bytes: 1024, max_instructions_chars: 50, max_speech_input_chars: "lots" } });
+    expect(limits.max_upload_bytes).toBe(1024);
+    expect(limits.max_instructions_chars).toBe(50);
+    expect(limits.max_speech_input_chars).toBe(4096);
   });
 });

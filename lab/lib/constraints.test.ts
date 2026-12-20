@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
 
 import { speechProblems, textProblems, transcriptionProblems } from "./constraints";
-import { parseModel, type Model } from "./models";
+import { DEFAULT_LIMITS, parseModel, type Model } from "./models";
 
 function model(overrides: Record<string, unknown>): Model {
   return parseModel({
@@ -60,6 +60,18 @@ describe("transcriptionProblems", () => {
     expect(transcriptionProblems(model({}), null, clip(5, 26 * 1024 * 1024))[0]).toMatch(/capped at 25 MiB/);
   });
 
+  it("holds a request to the limits the server states", () => {
+    const limits = { ...DEFAULT_LIMITS, max_upload_bytes: 1048576, min_audio_seconds: 0.5, max_audio_seconds: 60 };
+    expect(transcriptionProblems(model({}), null, clip(0.3), limits)).toEqual(["The clip is shorter than 0.5 seconds."]);
+    expect(transcriptionProblems(model({}), null, clip(61), limits)).toEqual(["Takes at most 1 min; this clip is 1 min 1 s."]);
+    expect(transcriptionProblems(model({}), null, clip(5, 2 * 1048576), limits)).toEqual(["The file is 2 MiB; uploads are capped at 1 MiB."]);
+  });
+
+  it("asks for a language when the server says the model needs one", () => {
+    const m = model({ requires_language: true });
+    expect(transcriptionProblems(m, null, null)).toEqual(["Needs a language: it does not detect one."]);
+  });
+
   it("refuses a model that does not transcribe", () => {
     expect(transcriptionProblems(model({ tasks: ["tts"] }), null, null)).toContain("Does not transcribe speech.");
   });
@@ -74,6 +86,21 @@ describe("speechProblems", () => {
 
   it("names each problem", () => {
     expect(speechProblems(tts, "alloy", "ta", "")).toEqual(["Has no voice “alloy”.", "Does not list Tamil (ta).", "Type something to say."]);
+  });
+
+  it("holds instructions to the served limit, for a model that takes them only", () => {
+    const parler = model({ tasks: ["tts"], voices: ["Rohit"], capabilities: { instructions: "native" } });
+    const limits = { ...DEFAULT_LIMITS, max_instructions_chars: 10 };
+    expect(speechProblems(parler, "Rohit", null, "hi", limits, "Very slow.")).toEqual([]);
+    expect(speechProblems(parler, "Rohit", null, "hi", limits, "Slow and clear")).toEqual([
+      "The delivery description is 14 characters; the limit is 10.",
+    ]);
+    // A model without the capability is sent none, so they cannot be a problem for it.
+    expect(speechProblems(tts, "Ahana", null, "hi", limits, "Slow and clear")).toEqual([]);
+  });
+
+  it("holds the text to the served limit", () => {
+    expect(textProblems("a".repeat(11), { ...DEFAULT_LIMITS, max_speech_input_chars: 10 })).toEqual(["The text is 11 characters; the limit is 10."]);
   });
 
   it("counts characters, not UTF-16 units", () => {

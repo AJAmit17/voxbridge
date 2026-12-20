@@ -21,12 +21,15 @@ export interface Backend {
   platform: string;
   runtime: string;
   quantization?: string;
-  /** Not in the listing today; shown when a server sends it. */
+  /** Footprint and speed from a run on that platform; absent until measured. */
   measured?: Measured;
 }
 
 export interface Model {
   id: string;
+  /** The pinned weights served: Hugging Face repository and commit. */
+  repository: string | null;
+  revision: string | null;
   tasks: Task[];
   languages: string[];
   voices: string[];
@@ -36,7 +39,10 @@ export interface Model {
   limits: string[];
   requires: Requirement[];
   backends: Backend[];
+  /** Longest audio a transcription may be, the server's own cap included; null for no audio. */
   max_audio_seconds: number | null;
+  /** A transcription must name `language`: the model does not detect it. */
+  requires_language: boolean;
   available: boolean;
   unavailable_reason: string | null;
   loaded: boolean;
@@ -64,9 +70,12 @@ export function parseModel(raw: unknown): Model | null {
     if (typeof mark === "string" && MARKS.includes(mark)) capabilities[name] = mark as Mark;
   }
   const license = record(m.license);
+  const tasks = strings(m.tasks).filter((t): t is Task => t === "stt" || t === "tts" || t === "vad");
   return {
     id: m.id,
-    tasks: strings(m.tasks).filter((t): t is Task => t === "stt" || t === "tts" || t === "vad"),
+    repository: typeof m.repository === "string" ? m.repository : null,
+    revision: typeof m.revision === "string" ? m.revision : null,
+    tasks,
     languages: strings(m.languages),
     voices: strings(m.voices),
     capabilities,
@@ -94,7 +103,7 @@ export function parseModel(raw: unknown): Model | null {
         runtime: String(backend.runtime ?? ""),
         quantization: typeof backend.quantization === "string" ? backend.quantization : undefined,
       };
-      if (backend.measured) {
+      if (backend.measured && typeof backend.measured === "object") {
         parsed.measured = {
           footprint_mb: num(measured.footprint_mb),
           real_time_factor: num(measured.real_time_factor),
@@ -103,7 +112,11 @@ export function parseModel(raw: unknown): Model | null {
       }
       return parsed;
     }),
-    max_audio_seconds: num(m.max_audio_seconds) ?? null,
+    // A server that predates `requires_language` says it by leaving out language detection, and
+    // means its own 30-minute cap by a null `max_audio_seconds`.
+    max_audio_seconds: num(m.max_audio_seconds) ?? (tasks.includes("stt") ? DEFAULT_LIMITS.max_audio_seconds : null),
+    requires_language:
+      typeof m.requires_language === "boolean" ? m.requires_language : tasks.includes("stt") && capabilities.language_detection === undefined,
     // A server that predates `available` serves everything it lists.
     available: m.available !== false,
     unavailable_reason: typeof m.unavailable_reason === "string" ? m.unavailable_reason : null,
@@ -114,6 +127,37 @@ export function parseModel(raw: unknown): Model | null {
 export function parseModelList(raw: unknown): Model[] {
   const data = record(raw).data;
   return (Array.isArray(data) ? data : []).map(parseModel).filter((m): m is Model => m !== null);
+}
+
+/** What the server holds every request to, whatever the model. */
+export interface ServerLimits {
+  max_upload_bytes: number;
+  min_audio_seconds: number;
+  max_audio_seconds: number;
+  max_speech_input_chars: number;
+  max_speech_body_bytes: number;
+  max_instructions_chars: number;
+}
+
+/** The limits of a server too old to state them in its listing. */
+export const DEFAULT_LIMITS: ServerLimits = {
+  max_upload_bytes: 25 * 1024 * 1024,
+  min_audio_seconds: 0.1,
+  max_audio_seconds: 30 * 60,
+  max_speech_input_chars: 4096,
+  max_speech_body_bytes: 64 * 1024,
+  max_instructions_chars: 1000,
+};
+
+/** The listing's `server_limits`, each missing one taken from [`DEFAULT_LIMITS`]. */
+export function parseServerLimits(raw: unknown): ServerLimits {
+  const served = record(record(raw).server_limits);
+  const limits = { ...DEFAULT_LIMITS };
+  for (const key of Object.keys(limits) as (keyof ServerLimits)[]) {
+    const value = num(served[key]);
+    if (value !== undefined && value >= 0) limits[key] = value;
+  }
+  return limits;
 }
 
 export const TASK_NAMES: Record<Task, string> = {
@@ -178,7 +222,7 @@ export function defaultTranscriber(models: Model[], language: string | null = nu
     (m) =>
       m.available &&
       m.tasks.includes("stt") &&
-      (language ? m.languages.includes(language) : m.capabilities.language_detection !== undefined),
+      (language ? m.languages.includes(language) : !m.requires_language),
   );
   return usable.find((m) => m.loaded) ?? usable[0] ?? models.find((m) => m.available && m.tasks.includes("stt"));
 }

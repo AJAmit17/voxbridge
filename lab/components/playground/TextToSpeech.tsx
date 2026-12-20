@@ -5,14 +5,14 @@ import { useMemo, useRef, useState } from "react";
 import { concat, encodeWav } from "@/lib/audio";
 import { playback } from "@/lib/browser-audio";
 import { synthesize, type Speech } from "@/lib/client";
-import { speechProblems, textProblems } from "@/lib/constraints";
+import { instructionProblems, speechProblems, takesInstructions, textProblems } from "@/lib/constraints";
 import { formatMs, formatRtf } from "@/lib/format";
-import { anyLanguages, defaultSpeaker, type Model } from "@/lib/models";
+import { anyLanguages, defaultSpeaker, type Model, type ServerLimits } from "@/lib/models";
 import { SAMPLES } from "@/lib/samples";
 import { useObjectUrl } from "@/lib/use-object-url";
 
 import { Download, Play, Stop } from "../icons";
-import { Metric, PhaseLabel, StartingNotice, useNow, Waveform, type Phase } from "./parts";
+import { afterLoading, LoadingMetric, Metric, PhaseLabel, StartingNotice, TimingNote, useNow, Waveform, type Phase } from "./parts";
 import { LanguageSelect } from "./pickers";
 
 export interface SpeechRun {
@@ -28,6 +28,8 @@ export interface SpeechRun {
   heardMs?: number;
   /** The model was not in memory when the request went out. */
   cold: boolean;
+  /** How long the server spent loading the model for this request, once it has answered. */
+  loadMs?: number | null;
 }
 
 let runCounter = 0;
@@ -42,7 +44,7 @@ export function nextKey(): string {
  */
 export async function speakRun(
   run: SpeechRun,
-  args: { input: string; language: string | null; live: boolean; signal: AbortSignal },
+  args: { input: string; language: string | null; instructions: string | null; live: boolean; signal: AbortSignal },
   update: (change: Partial<SpeechRun>) => void,
 ): Promise<Speech | null> {
   const chunks: Float32Array[] = [];
@@ -50,11 +52,13 @@ export async function speakRun(
   let heard = false;
   try {
     const result = await synthesize(
-      { model: run.model, voice: run.voice, language: args.language, input: args.input },
+      { model: run.model, voice: run.voice, language: args.language, input: args.input, instructions: args.instructions },
       {
         signal: args.signal,
         onWaiting: (w) => update({ phase: { kind: "waiting", attempt: w.attempt, retryAt: w.retryAt, message: w.message } }),
         onSending: () => update({ phase: { kind: "running", since: Date.now(), label: run.cold ? "Loading the model" : "Waiting for audio" } }),
+        // The server answers once the model is loaded: from here on it is generating.
+        onAnswer: (loadMs) => update({ loadMs, phase: { kind: "running", since: Date.now(), label: "Waiting for audio" } }),
         onAudio: (samples, atMs) => {
           chunks.push(samples);
           if (args.live) {
@@ -100,16 +104,21 @@ export function SpeechCard({ run, children }: { run: SpeechRun; children?: React
   );
   const url = useObjectUrl(wav);
 
-  const rtf = result && audioS > 0 ? result.totalMs / 1000 / audioS : null;
+  // Times from sending, less any time the server spent loading the model for this request.
+  const firstAudioMs = afterLoading(result?.firstAudioMs, result?.loadMs);
+  const totalMs = afterLoading(result?.totalMs, result?.loadMs);
+  const heardMs = afterLoading(run.heardMs, run.loadMs);
+  const rtf = totalMs !== null && audioS > 0 ? totalMs / 1000 / audioS : null;
   return (
     <article
       className="result"
       data-state={phase.kind}
       data-testid={`speech-${run.model}-${run.voice}`}
       data-playing={playing ? "true" : "false"}
-      data-first-audio-ms={result?.firstAudioMs ?? undefined}
-      data-total-ms={result?.totalMs ?? undefined}
-      data-heard-ms={run.heardMs}
+      data-first-audio-ms={firstAudioMs ?? undefined}
+      data-total-ms={totalMs ?? undefined}
+      data-heard-ms={heardMs ?? undefined}
+      data-load-ms={run.loadMs ?? undefined}
       aria-label={`Speech from ${run.model}, voice ${run.voice}`}
     >
       <div className="result-head">
@@ -130,21 +139,20 @@ export function SpeechCard({ run, children }: { run: SpeechRun; children?: React
       )}
       {(result || run.heardMs !== undefined) && (
         <dl className="metrics">
+          <LoadingMetric loadMs={run.loadMs} />
           <Metric
             label="First audio"
-            value={formatMs(result?.firstAudioMs ?? null)}
-            title="From sending the request to its first audio bytes reaching the browser, through the Lab's proxy"
+            value={formatMs(firstAudioMs)}
+            title="From sending the request, or from the model being loaded for it, to its first audio bytes reaching the browser, through the Lab's proxy"
           />
-          {run.heardMs !== undefined && <Metric label="Heard after" value={formatMs(run.heardMs)} title="Until that audio started playing" />}
-          <Metric label="Total" value={formatMs(result?.totalMs ?? null)} />
+          {heardMs !== null && <Metric label="Heard after" value={formatMs(heardMs)} title="Until that audio started playing" />}
+          <Metric label="Total" value={formatMs(totalMs)} />
           <Metric label="Audio" value={audioS ? `${audioS.toFixed(1)} s` : "—"} />
           <Metric label="Real-time factor" value={formatRtf(rtf)} title="Total time ÷ audio length; below 1 is faster than real time" />
           {result && result.waitedS > 0 && <Metric label="Waited to load" value={`${result.waitedS} s`} />}
         </dl>
       )}
-      {result && run.cold && (
-        <p className="footnote">The model was not in memory when this was sent, so these times include loading it.</p>
-      )}
+      {result && <TimingNote cold={run.cold} loadMs={result.loadMs} />}
       {finished && run.samples && (
         <div className="run-row">
           <button
@@ -188,19 +196,21 @@ export function SampleChips({ onPick }: { onPick: (text: string, language: strin
 
 export function SpeechText({
   id,
+  limits,
   text,
   language,
   onText,
   onPick,
 }: {
   id: string;
+  limits: ServerLimits;
   text: string;
   language: string;
   onText: (text: string) => void;
   onPick: (text: string, language: string) => void;
 }) {
   const chars = [...text].length;
-  const problems = text ? textProblems(text) : [];
+  const problems = text ? textProblems(text, limits) : [];
   return (
     <div className="field">
       <label htmlFor={id}>Text</label>
@@ -215,14 +225,52 @@ export function SpeechText({
         rows={4}
       />
       <span className={`hint num${problems.length ? " problem" : ""}`} id={`${id}-count`}>
-        {problems.length ? problems.join(" ") : `${chars} of 4096 characters`}
+        {problems.length ? problems.join(" ") : `${chars} of ${limits.max_speech_input_chars} characters`}
       </span>
     </div>
   );
 }
 
-export function TextToSpeech({ models }: { models: Model[] }) {
+/**
+ * The free-text delivery description (`instructions`) for the models that take one, such as
+ * Indic Parler-TTS; models without the capability are sent none.
+ */
+function Delivery({
+  models,
+  value,
+  limits,
+  onChange,
+}: {
+  models: Model[];
+  value: string;
+  limits: ServerLimits;
+  onChange: (value: string) => void;
+}) {
+  const problems = instructionProblems(value, limits);
+  return (
+    <div className="field">
+      <label htmlFor="tts-instructions">Delivery</label>
+      <textarea
+        id="tts-instructions"
+        value={value}
+        onChange={(e) => onChange(e.target.value)}
+        placeholder="A description of the voice and how it speaks, e.g. “A calm female speaker, slow and clear, with very clear audio.”"
+        aria-describedby="tts-instructions-hint"
+        rows={2}
+      />
+      <span className={`hint num${problems.length ? " problem" : ""}`} id="tts-instructions-hint">
+        {problems.length
+          ? problems.join(" ")
+          : `Sent as instructions to ${models.map((m) => m.id).join(", ")} only. ${[...value].length} of ${limits.max_instructions_chars} characters.`}
+      </span>
+    </div>
+  );
+}
+
+export function TextToSpeech({ models, limits }: { models: Model[]; limits: ServerLimits }) {
   const tts = models.filter((m) => m.tasks.includes("tts"));
+  const instructed = tts.filter((m) => m.available && takesInstructions(m));
+  const [instructions, setInstructions] = useState("");
   const [text, setText] = useState(SAMPLES[1].text);
   const [language, setLanguage] = useState(SAMPLES[1].language);
   const [voices, setVoices] = useState<string[]>(() => {
@@ -239,7 +287,8 @@ export function TextToSpeech({ models }: { models: Model[] }) {
     const [model, voice] = v.split("\u0000");
     return { model: tts.find((m) => m.id === model), voice };
   });
-  const sendable = combos.filter((c) => c.model && speechProblems(c.model, c.voice, language || null, text).length === 0);
+  const problemsOf = (model: Model, voice: string) => speechProblems(model, voice, language || null, text, limits, instructions);
+  const sendable = combos.filter((c) => c.model && problemsOf(c.model, c.voice).length === 0);
 
   function toggleVoice(key: string, on: boolean) {
     setVoices((vs) => (on ? [...vs, key] : vs.filter((v) => v !== key)));
@@ -251,10 +300,10 @@ export function TextToSpeech({ models }: { models: Model[] }) {
     const controller = new AbortController();
     abort.current = controller;
     setRunning(true);
-    const plan: SpeechRun[] = combos
+    const plan: (SpeechRun & { instructed: boolean })[] = combos
       .filter((c) => c.model)
       .map((c) => {
-        const reasons = speechProblems(c.model!, c.voice, language || null, text);
+        const reasons = problemsOf(c.model!, c.voice);
         return {
           key: nextKey(),
           model: c.model!.id,
@@ -263,12 +312,14 @@ export function TextToSpeech({ models }: { models: Model[] }) {
           samples: null,
           sampleRate: 24_000,
           cold: !c.model!.loaded,
+          instructed: takesInstructions(c.model!),
         };
       });
     setRuns(plan);
     for (const r of plan) {
       if (r.phase.kind === "skipped" || controller.signal.aborted) continue;
-      await speakRun(r, { input: text, language: language || null, live, signal: controller.signal }, (change) =>
+      const sent = r.instructed && instructions.trim() ? instructions : null;
+      await speakRun(r, { input: text, language: language || null, instructions: sent, live, signal: controller.signal }, (change) =>
         setRuns((rs) => rs.map((x) => (x.key === r.key ? { ...x, ...change } : x))),
       );
     }
@@ -288,6 +339,7 @@ export function TextToSpeech({ models }: { models: Model[] }) {
       <div className="controls">
         <SpeechText
           id="tts-text"
+          limits={limits}
           text={text}
           language={language}
           onText={setText}
@@ -297,6 +349,7 @@ export function TextToSpeech({ models }: { models: Model[] }) {
           }}
         />
         <LanguageSelect id="tts-language" label="Language" languages={languages} value={language} onChange={setLanguage} />
+        {instructed.length > 0 && <Delivery models={instructed} value={instructions} limits={limits} onChange={setInstructions} />}
         {tts.map((m) => (
           <fieldset key={m.id} className="control-group" style={{ border: 0, padding: 0, margin: 0 }} disabled={!m.available}>
             <legend className="field-label" style={{ marginBottom: 8 }}>
