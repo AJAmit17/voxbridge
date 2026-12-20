@@ -27,6 +27,9 @@ gated = false
 [capabilities]
 segment_timestamps = "native"
 language_detection = "native"
+# Live sessions (WS /v1/realtime): VoxBridge finds where each utterance ends with Silero VAD and transcribes it
+# whole. The model streams no partial text, so a live transcript arrives once per utterance.
+turn_detection = "runtime"
 
 [[backends]]
 platform = "macos-arm64"

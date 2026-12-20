@@ -23,6 +23,7 @@ use tokio::sync::mpsc;
 use crate::adapter::{Speech, SpeechError};
 use crate::audio::{self, AudioError};
 use crate::manager::{InUse, ModelManager, UseError};
+use crate::realtime;
 use crate::registry::{Manifest, Task};
 use crate::supervisor::StartError;
 
@@ -59,7 +60,8 @@ pub fn router(models: Arc<ModelManager>) -> Router {
             post(speak).layer(DefaultBodyLimit::max(MAX_SPEECH_BODY_BYTES)),
         )
         .layer(DefaultBodyLimit::max(MAX_UPLOAD_BYTES))
-        .with_state(models)
+        .with_state(models.clone())
+        .merge(realtime::router(models, realtime::Limits::default()))
 }
 
 async fn list_models(State(models): State<Arc<ModelManager>>) -> Json<Value> {
@@ -494,7 +496,7 @@ fn sse_event(event: &Value) -> Bytes {
 }
 
 /// Standard base64 with padding.
-fn base64(bytes: &[u8]) -> String {
+pub(crate) fn base64(bytes: &[u8]) -> String {
     const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
     let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
     for chunk in bytes.chunks(3) {
