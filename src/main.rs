@@ -8,6 +8,7 @@ use tokio::signal::unix::{SignalKind, signal};
 use voxbridge::gateway;
 use voxbridge::manager::ModelManager;
 use voxbridge::registry::Registry;
+use voxbridge::voices::{self, Voices};
 
 #[derive(Parser)]
 #[command(version, about)]
@@ -37,6 +38,11 @@ enum Command {
         /// each. Without it every request that carries an `Origin` header is refused.
         #[arg(long = "allow-origin", value_name = "ORIGIN")]
         allow_origin: Vec<String>,
+        /// Where stored voices, their consent recordings and the audit log of their use are
+        /// kept, private to this user. Default: `~/Library/Application Support/VoxBridge` on
+        /// macOS, `$XDG_DATA_HOME/voxbridge` or `~/.local/share/voxbridge` elsewhere.
+        #[arg(long, value_name = "DIR")]
+        data_dir: Option<PathBuf>,
     },
 }
 
@@ -48,6 +54,7 @@ async fn main() -> anyhow::Result<()> {
         memory_budget_mb,
         experimental,
         allow_origin,
+        data_dir,
     } = Cli::parse().command;
     if std::process::id() == 1 {
         // A worker's own children outlive it briefly as it ends, and are then the server's to
@@ -64,6 +71,13 @@ async fn main() -> anyhow::Result<()> {
     registry.opt_in(&experimental)?;
     let worker_dir = models.parent().unwrap_or(&models).to_owned();
     let manager = Arc::new(ModelManager::new(registry, memory_budget_mb, worker_dir));
+    let data_dir = data_dir
+        .or_else(voices::default_dir)
+        .context("no home directory to keep data in; pass `--data-dir`")?;
+    let voices = Arc::new(
+        Voices::open(&data_dir)
+            .with_context(|| format!("opening the voice store in {}", data_dir.display()))?,
+    );
 
     let listener = tokio::net::TcpListener::bind(bind).await?;
     let access = gateway::Access {
@@ -75,8 +89,9 @@ async fn main() -> anyhow::Result<()> {
             .collect(),
     };
     eprintln!(
-        "voxbridge listening on http://{} (memory budget {memory_budget_mb} MB)",
-        access.bound
+        "voxbridge listening on http://{} (memory budget {memory_budget_mb} MB, data in {})",
+        access.bound,
+        data_dir.display()
     );
     if access.exposed() {
         eprintln!(
@@ -86,7 +101,7 @@ async fn main() -> anyhow::Result<()> {
         );
     }
     let mut terminate = signal(SignalKind::terminate())?;
-    let server = axum::serve(listener, gateway::router(manager.clone(), access));
+    let server = axum::serve(listener, gateway::router(manager.clone(), voices, access));
     tokio::select! {
         result = async { server.await } => result?,
         _ = tokio::signal::ctrl_c() => eprintln!("interrupted; stopping"),

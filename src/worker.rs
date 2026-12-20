@@ -344,9 +344,10 @@ mod tests {
         Speech {
             model: "standin",
             input: "hello",
-            voice,
+            voice: Some(voice),
             language: Some("en"),
             instructions: None,
+            reference: None,
         }
     }
 

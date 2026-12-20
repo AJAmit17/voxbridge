@@ -15,6 +15,10 @@ the `samples/jfk.wav` clip shipped by github.com/ggml-org/whisper.cpp. Fixture
 `fixtures/hindi.wav`, for models without English: synthetic speech made with Maya 2 Native
 (maya-research/maya2-native, Apache-2.0) from "नमस्ते, आज मौसम बहुत अच्छा है। मैं सोच रहा था
 कि शाम को पार्क में टहलने चलें और उसके बाद साथ में चाय पिएँ।", resampled to 16 kHz mono.
+Fixtures `fixtures/thoma_sample.wav` and `fixtures/thoma_consent.wav`, the sample and consent
+statement a stored voice is made from: synthetic speech made with Indic Parler-TTS
+(ai4bharat/indic-parler-tts, Apache-2.0) in its preset voice "Thoma", from `THOMA_SAMPLE_TEXT`
+and `THOMA_CONSENT_TEXT` below, resampled to 16 kHz mono. No person's voice is cloned.
 """
 
 import array
@@ -126,6 +130,7 @@ def standin_models(tmp_path_factory: pytest.TempPathFactory) -> Path:
         languages = ["en"]
         voices = ["Tone", "fail", "reject"]
         license = {{ code = "MIT", weights = "MIT", gated = false }}
+        capabilities = {{ voice_cloning = "native" }}
 
         [[backends]]
         platform = "{here}"
@@ -140,9 +145,11 @@ def standin_models(tmp_path_factory: pytest.TempPathFactory) -> Path:
 def serve(
     binary: Path, models: Path, tmp_path_factory: pytest.TempPathFactory
 ) -> Iterator[str]:
-    """Run `binary` on `models` until the session ends, even when tests fail."""
+    """Run `binary` on `models`, with a data directory of its own, until the session ends, even
+    when tests fail."""
     port = free_port()
     log = tmp_path_factory.mktemp("server") / "voxbridge.log"
+    data = tmp_path_factory.mktemp("data")
     opt_in = [
         arg
         for model in STT_MODELS + TTS_MODELS
@@ -153,6 +160,7 @@ def serve(
     with log.open("w") as log_file:
         process = subprocess.Popen(
             [binary, "serve", "--bind", f"127.0.0.1:{port}", "--models", models]
+            + ["--data-dir", data]
             + opt_in,
             cwd=REPO,
             stdout=log_file,
@@ -849,3 +857,155 @@ def test_live_session_refusals(client: openai.OpenAI) -> None:
             assert connection.recv().type == "input_audio_buffer.cleared"
         finally:
             watchdog.cancel()
+
+
+# Stored voices: consents and voices through the client's own `voice_consents` and `voices`.
+
+THOMA_SAMPLE_TEXT = (
+    "Every morning I walk to the market near the river, buy fresh vegetables, and talk with the "
+    "old man who sells mangoes."
+)
+THOMA_CONSENT_TEXT = "I am the owner of this voice, and I consent to it being used to create a synthetic voice."
+
+
+def tone_wav(seconds: float) -> bytes:
+    """`seconds` of a 220 Hz tone, 16 kHz 16-bit mono WAV: a recording with no one in it."""
+    buffer = io.BytesIO()
+    with wave.open(buffer, "wb") as w:
+        w.setnchannels(1)
+        w.setsampwidth(2)
+        w.setframerate(16_000)
+        w.writeframes(
+            array.array(
+                "h",
+                (
+                    int(8000 * math.sin(2 * math.pi * 220 * i / 16_000))
+                    for i in range(int(seconds * 16_000))
+                ),
+            ).tobytes()
+        )
+    return buffer.getvalue()
+
+
+def test_voice_consents_through_the_client(standin_client: openai.OpenAI) -> None:
+    consents = standin_client.audio.voice_consents
+    made = [
+        consents.create(
+            name=f"Speaker {i}", language="en-IN", recording=("c.wav", tone_wav(2))
+        )
+        for i in range(3)
+    ]
+    first = made[0]
+    assert first.object == "audio.voice_consent"
+    assert first.id.startswith("cons_") and first.language == "en-IN"
+    assert consents.retrieve(first.id) == first
+    # The client follows the cursor through every page.
+    listed = [c.id for c in consents.list(limit=1)]
+    assert set(listed) >= {c.id for c in made}
+    assert consents.update(first.id, name="Renamed").name == "Renamed"
+    for consent in made:
+        deleted = consents.delete(consent.id)
+        assert (deleted.id, deleted.deleted) == (consent.id, True)
+    with pytest.raises(openai.NotFoundError):
+        consents.retrieve(first.id)
+    with pytest.raises(openai.BadRequestError, match="decode"):
+        consents.create(name="x", language="en", recording=("c.wav", b"not audio"))
+
+
+def test_a_stored_voice_through_the_client(
+    standin_client: openai.OpenAI, standin_server: str
+) -> None:
+    consent = standin_client.audio.voice_consents.create(
+        name="Speaker", language="en", recording=("c.wav", tone_wav(2))
+    )
+    voice = standin_client.audio.voices.create(
+        name="Speaker",
+        consent=consent.id,
+        audio_sample=("s.wav", tone_wav(4)),
+        extra_body={"transcript": "A tone.", "language": "en"},
+    )
+    assert (voice.object, voice.type, voice.name) == (
+        "audio.voice",
+        "audio_sample",
+        "Speaker",
+    )
+    assert voice.id.startswith("voice_")
+    listed = get_json(f"{standin_server}/v1/audio/voices?model={STANDIN}")["data"]
+    assert {"id": voice.id, "object": "audio.voice"}.items() <= listed[-1].items()
+
+    pcm = standin_client.audio.speech.create(
+        **(speech_request(STANDIN) | {"voice": {"id": voice.id}}), response_format="pcm"
+    ).content
+    check_speech(pcm)
+
+    assert standin_client.audio.voices.delete(voice.id).deleted
+    with pytest.raises(openai.NotFoundError):
+        standin_client.audio.speech.create(
+            **(speech_request(STANDIN) | {"voice": {"id": voice.id}})
+        )
+    standin_client.audio.voice_consents.delete(consent.id)
+
+
+def test_cloning_needs_a_stored_voice_and_its_consent(
+    standin_client: openai.OpenAI,
+) -> None:
+    with pytest.raises(openai.NotFoundError):
+        standin_client.audio.speech.create(
+            **(speech_request(STANDIN) | {"voice": {"id": "voice_" + "0" * 32}})
+        )
+    with pytest.raises(openai.BadRequestError, match="consent"):
+        standin_client.audio.voices.create(
+            name="x", consent="cons_" + "0" * 32, audio_sample=("s.wav", tone_wav(4))
+        )
+    # Voices from a description are not something VoxBridge makes.
+    with pytest.raises(openai.BadRequestError, match="type"):
+        standin_client.audio.voices.create(
+            name="x", type="prompt", prompt="A warm, calm narrator."
+        )
+    # Audio sent beside a speech request is not a voice: the stand-in speaks its tone.
+    request = speech_request(STANDIN)
+    reference = {"audio": base64.b64encode(bytes(4800)).decode()}
+    request["extra_body"] |= {"reference": reference, "ref_audio": reference["audio"]}
+    pcm = standin_client.audio.speech.create(**request, response_format="pcm").content
+    check_speech(pcm)
+
+
+CLONERS = [
+    m for m in TTS_MODELS if "voice_cloning" in manifest(m).get("capabilities", {})
+]
+
+
+@pytest.mark.parametrize("model", CLONERS or [None])
+def test_a_model_speaks_another_language_in_a_stored_voice(
+    client: openai.OpenAI, model: str | None
+) -> None:
+    """The real model: a voice made from an English sample and its consent speaks Hindi."""
+    if model is None:
+        pytest.skip("no model under test clones voices")
+    consent = client.audio.voice_consents.create(
+        name="Thoma",
+        language="en",
+        recording=(FIXTURES / "thoma_consent.wav").open("rb"),
+    )
+    voice = client.audio.voices.create(
+        name="Thoma",
+        consent=consent.id,
+        audio_sample=(FIXTURES / "thoma_sample.wav").open("rb"),
+        extra_body={"transcript": THOMA_SAMPLE_TEXT, "language": "en"},
+    )
+    try:
+        audio = client.audio.speech.create(
+            model=model,
+            voice={"id": voice.id},
+            input=SENTENCES["hi"],
+            response_format="wav",
+            extra_body={"language": "hi"},
+        ).content
+        assert audio[:4] == b"RIFF"
+        check_speech(audio[44:], model_rate(model))
+    finally:
+        client.audio.voice_consents.delete(consent.id)
+    with pytest.raises(openai.NotFoundError):
+        client.audio.speech.create(
+            model=model, voice={"id": voice.id}, input=SENTENCES["hi"]
+        )

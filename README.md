@@ -46,6 +46,19 @@ docker run --rm -p 127.0.0.1:8000:8000 -v voxbridge-data:/data -e HF_TOKEN voxbr
 
 The image starts the server under `tini`. If you run the binary as process 1 yourself, use `docker run --init`. Otherwise no process reaps the processes a worker leaves behind: they pile up as zombies, and each model unload waits its full five-second grace period for them.
 
+## Stored voices
+
+A model whose manifest declares `voice_cloning` (Maya 2 Native) can speak in a stored voice, and only in one: there is no way to hand it audio in a speech request. A voice is made from a sample of a speaker under a consent: a recording of that speaker reading a consent statement. The endpoints are OpenAI's, so the official client's `audio.voice_consents` and `audio.voices` work as they are:
+
+```python
+consent = client.audio.voice_consents.create(name="Asha", language="hi", recording=open("consent.wav", "rb"))
+voice = client.audio.voices.create(name="Asha", consent=consent.id, audio_sample=open("sample.wav", "rb"),
+                                   extra_body={"transcript": "What the sample says.", "language": "en"})
+client.audio.speech.create(model="maya2-native", voice={"id": voice.id}, input="नमस्ते", extra_body={"language": "hi"})
+```
+
+VoxBridge keeps the consent recording as evidence; it does not check what it says or that it is the sample's speaker. Recordings live under `--data-dir` (by default `~/Library/Application Support/VoxBridge` on macOS, `~/.local/share/voxbridge` elsewhere), readable by your user only, with `audit.log` beside them: one line per consent and voice made or deleted and per synthesis in a stored voice, holding ids, model and time. Deleting a consent deletes every voice made under it.
+
 ## The Lab
 
 `lab/` is a small web dashboard for trying the models a running server serves, comparing them side by side, reading the registry, and viewing a benchmark report. It talks only to the public API, through its own server, so VoxBridge needs no cross-origin settings.

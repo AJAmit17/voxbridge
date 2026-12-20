@@ -10,25 +10,26 @@ use anyhow::{Context, anyhow, bail};
 use axum::body::{Body, Bytes};
 use axum::extract::multipart::MultipartError;
 use axum::extract::rejection::JsonRejection;
-use axum::extract::{DefaultBodyLimit, Multipart, Query, Request, State};
+use axum::extract::{DefaultBodyLimit, Multipart, Path, Query, Request, State};
 use axum::http::uri::Authority;
 use axum::http::{HeaderMap, StatusCode, header};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
-use axum::{Json, Router};
+use axum::{Extension, Json, Router};
 use futures_util::StreamExt;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::sync::mpsc;
 
-use crate::adapter::{Speech, SpeechError};
+use crate::adapter::{Reference, Speech, SpeechError};
 use crate::audio::{self, AudioError};
 use crate::manager::{InUse, ModelManager, UseError};
 use crate::realtime;
 use crate::registry::{Manifest, Task};
 use crate::supervisor::StartError;
+use crate::voices::{self, Refusal, Voices};
 
 /// OpenAI's own upload limit for transcription.
 const MAX_UPLOAD_BYTES: usize = 25 * 1024 * 1024;
@@ -56,17 +57,44 @@ const STDERR_KEPT: u64 = 4096;
 /// Seconds a client told to try again should wait.
 const RETRY_AFTER_S: u64 = 10;
 
-pub fn router(models: Arc<ModelManager>, access: Access) -> Router {
+/// OpenAI's limit on a consent recording or a voice sample.
+const MAX_RECORDING_BYTES: usize = 10 * 1024 * 1024;
+
+/// A voice sample, in seconds: OpenAI asks for at least five seconds of speech and takes up to
+/// 60; Maya 2's port asks for 3 to 10. Every second is sent with every synthesis in the voice.
+const SAMPLE_SECONDS: (f64, f64) = (3.0, 30.0);
+
+/// A consent recording, in seconds: one spoken statement.
+const CONSENT_SECONDS: (f64, f64) = (1.0, 60.0);
+
+/// Quieter than this throughout (-60 dBFS RMS) is no recording of anyone.
+const SILENCE_RMS: f32 = 0.001;
+
+pub fn router(models: Arc<ModelManager>, voices: Arc<Voices>, access: Access) -> Router {
+    let recordings = DefaultBodyLimit::max(MAX_RECORDING_BYTES + 64 * 1024);
     let api = Router::new()
         .route("/health", get(|| async { Json(json!({"status": "ok"})) }))
         .route("/v1/audio/models", get(list_models))
-        .route("/v1/audio/voices", get(list_voices))
+        .route(
+            "/v1/audio/voices",
+            get(list_voices).post(create_voice).layer(recordings),
+        )
+        .route("/v1/audio/voices/{id}", axum::routing::delete(delete_voice))
+        .route(
+            "/v1/audio/voice_consents",
+            get(list_consents).post(create_consent).layer(recordings),
+        )
+        .route(
+            "/v1/audio/voice_consents/{id}",
+            get(get_consent).post(rename_consent).delete(delete_consent),
+        )
         .route("/v1/audio/transcriptions", post(transcribe))
         .route(
             "/v1/audio/speech",
             post(speak).layer(DefaultBodyLimit::max(MAX_SPEECH_BODY_BYTES)),
         )
         .layer(DefaultBodyLimit::max(MAX_UPLOAD_BYTES))
+        .layer(Extension(voices))
         .with_state(models.clone())
         .merge(realtime::router(models, realtime::Limits::default()));
     guard(api, access)
@@ -182,15 +210,19 @@ struct VoicesQuery {
     model: Option<String>,
 }
 
-/// Every named voice, or those of `?model=`.
+/// Every model's own voices, or those of `?model=`, each `"object": "voice"` with its `model`;
+/// then the stored voices, in OpenAI's `audio.voice` shape, unless `?model=` names a model that
+/// cannot speak in them. Neither recordings nor consents are listed here.
 async fn list_voices(
     State(models): State<Arc<ModelManager>>,
+    Extension(voices): Extension<Arc<Voices>>,
     Query(query): Query<VoicesQuery>,
 ) -> Result<Json<Value>, ApiError> {
-    if let Some(id) = &query.model {
-        find_model(&models, id)?;
-    }
-    let data: Vec<Value> = models
+    let clones = match &query.model {
+        Some(id) => clones(find_model(&models, id)?),
+        None => true,
+    };
+    let mut data: Vec<Value> = models
         .registry()
         .iter()
         .filter(|m| query.model.as_ref().is_none_or(|id| *id == m.id))
@@ -200,7 +232,353 @@ async fn list_voices(
                 .map(|v| json!({"id": v, "object": "voice", "model": m.id}))
         })
         .collect();
+    if clones {
+        let stored = blocking(move || Ok(voices.voices()?)).await?;
+        data.extend(stored.iter().map(voice_object));
+    }
     Ok(Json(json!({"object": "list", "data": data})))
+}
+
+/// Whether `manifest` declares that it speaks in stored voices.
+fn clones(manifest: &Manifest) -> bool {
+    manifest.capabilities.contains_key("voice_cloning")
+}
+
+/// OpenAI's `Voice` object. The consent it was made under, its transcript and its sample stay
+/// out of every response.
+fn voice_object(voice: &voices::Voice) -> Value {
+    json!({
+        "id": voice.id,
+        "object": "audio.voice",
+        "type": "audio_sample",
+        "name": voice.name,
+        "created_at": voice.created_at,
+    })
+}
+
+/// OpenAI's `VoiceConsent` object. The recording stays out of every response.
+fn consent_object(consent: &voices::Consent) -> Value {
+    json!({
+        "id": consent.id,
+        "object": "audio.voice_consent",
+        "name": consent.name,
+        "language": consent.language,
+        "created_at": consent.created_at,
+    })
+}
+
+/// A recording uploaded for the store: decoded through the same path as any upload, to mono at
+/// the store's rate, and refused unless it lasts within `seconds` and is not silent.
+async fn recording(
+    bytes: Option<Bytes>,
+    field: &'static str,
+    seconds: (f64, f64),
+) -> Result<Vec<f32>, ApiError> {
+    let bytes = bytes.ok_or_else(|| ApiError::invalid(field, format!("missing `{field}`")))?;
+    if bytes.len() > MAX_RECORDING_BYTES {
+        return Err(ApiError {
+            status: StatusCode::PAYLOAD_TOO_LARGE,
+            message: format!("`{field}` is larger than 10 MiB"),
+            param: Some(field),
+            code: None,
+            retry_after: false,
+        });
+    }
+    let cancel = CancelOnDrop(Arc::new(AtomicBool::new(false)));
+    let flag = cancel.0.clone();
+    let samples =
+        tokio::task::spawn_blocking(move || audio::decode_at(&bytes, voices::SAMPLE_RATE, &flag))
+            .await
+            .map_err(ApiError::internal)?
+            .map_err(|e| ApiError {
+                param: Some(field),
+                ..ApiError::from(e)
+            })?;
+    drop(cancel);
+    let duration = samples.len() as f64 / f64::from(voices::SAMPLE_RATE);
+    let (shortest, longest) = seconds;
+    if !(shortest..=longest).contains(&duration) {
+        return Err(ApiError::invalid(
+            field,
+            format!("`{field}` is {duration:.1} seconds; it must be {shortest} to {longest}"),
+        ));
+    }
+    let rms = (samples.iter().map(|s| s * s).sum::<f32>() / samples.len() as f32).sqrt();
+    if rms < SILENCE_RMS {
+        return Err(ApiError::invalid(field, format!("`{field}` is silent")));
+    }
+    Ok(samples)
+}
+
+/// A label: present, not blank, at most [`voices::MAX_NAME_CHARS`].
+fn label(name: Option<String>) -> Result<String, ApiError> {
+    let name = name.filter(|n| !n.trim().is_empty());
+    let name = name.ok_or_else(|| ApiError::invalid("name", "missing `name`"))?;
+    if name.chars().count() > voices::MAX_NAME_CHARS {
+        return Err(ApiError::invalid(
+            "name",
+            format!(
+                "`name` is longer than {} characters",
+                voices::MAX_NAME_CHARS
+            ),
+        ));
+    }
+    Ok(name)
+}
+
+fn full(kind: &str) -> ApiError {
+    ApiError::invalid(
+        "name",
+        format!(
+            "the store holds {} {kind} already; delete one first",
+            voices::MAX_ENTRIES
+        ),
+    )
+}
+
+/// `POST /v1/audio/voice_consents`, multipart: `name`, `language` (BCP 47) and `recording`, the
+/// speaker reading a consent statement. VoxBridge keeps the recording as evidence; it does not
+/// check what it says.
+async fn create_consent(
+    Extension(voices): Extension<Arc<Voices>>,
+    mut multipart: Multipart,
+) -> Result<Json<Value>, ApiError> {
+    let (mut name, mut language, mut file) = (None, None, None);
+    while let Some(field) = multipart.next_field().await? {
+        match field.name().unwrap_or_default() {
+            "name" => name = Some(field.text().await?),
+            "language" => language = Some(field.text().await?),
+            "recording" => file = Some(field.bytes().await?),
+            _ => {}
+        }
+    }
+    let name = label(name)?;
+    let language = language.unwrap_or_default();
+    // BCP 47: subtags of letters and digits joined by `-`; RFC 5646 bounds a tag at 35.
+    let tag = !language.is_empty()
+        && language.len() <= 35
+        && language
+            .split('-')
+            .all(|t| (1..=8).contains(&t.len()) && t.bytes().all(|b| b.is_ascii_alphanumeric()));
+    if !tag {
+        return Err(ApiError::invalid(
+            "language",
+            "`language` must be a BCP 47 tag, such as `en-US` or `hi`",
+        ));
+    }
+    let samples = recording(file, "recording", CONSENT_SECONDS).await?;
+    let consent = blocking(move || {
+        voices
+            .create_consent(&name, &language, &samples)
+            .map_err(|e| match e {
+                Refusal::Full => full("consents"),
+                Refusal::Io(e) => ApiError::internal(e),
+                Refusal::NotFound | Refusal::NoConsent => unreachable!("a new consent"),
+            })
+    })
+    .await?;
+    Ok(Json(consent_object(&consent)))
+}
+
+#[derive(Deserialize)]
+struct ListQuery {
+    after: Option<String>,
+    limit: Option<usize>,
+}
+
+/// `GET /v1/audio/voice_consents`: OpenAI's cursor page, oldest first.
+async fn list_consents(
+    Extension(voices): Extension<Arc<Voices>>,
+    Query(query): Query<ListQuery>,
+) -> Result<Json<Value>, ApiError> {
+    let limit = query.limit.unwrap_or(20);
+    if !(1..=100).contains(&limit) {
+        return Err(ApiError::invalid("limit", "`limit` must be 1 to 100"));
+    }
+    let all = blocking(move || Ok(voices.consents()?)).await?;
+    let start = match &query.after {
+        Some(after) => all
+            .iter()
+            .position(|c| c.id == *after)
+            .map_or(all.len(), |i| i + 1),
+        None => 0,
+    };
+    let page = &all[start..(start + limit).min(all.len())];
+    Ok(Json(json!({
+        "object": "list",
+        "data": page.iter().map(consent_object).collect::<Vec<_>>(),
+        "first_id": page.first().map(|c| &c.id),
+        "last_id": page.last().map(|c| &c.id),
+        "has_more": start + page.len() < all.len(),
+    })))
+}
+
+fn no_consent(id: &str) -> ApiError {
+    ApiError::not_found(
+        "consent_id",
+        "consent_not_found",
+        format!("consent `{id}` does not exist"),
+    )
+}
+
+async fn get_consent(
+    Extension(voices): Extension<Arc<Voices>>,
+    Path(id): Path<String>,
+) -> Result<Json<Value>, ApiError> {
+    let consent = blocking(move || voices.consent(&id).ok_or_else(|| no_consent(&id))).await?;
+    Ok(Json(consent_object(&consent)))
+}
+
+#[derive(Deserialize)]
+struct Rename {
+    name: Option<String>,
+}
+
+/// `POST /v1/audio/voice_consents/{id}`: a new label; nothing else of a consent changes.
+async fn rename_consent(
+    Extension(voices): Extension<Arc<Voices>>,
+    Path(id): Path<String>,
+    body: Result<Json<Rename>, JsonRejection>,
+) -> Result<Json<Value>, ApiError> {
+    let name = label(body?.0.name)?;
+    let consent = blocking(move || {
+        voices.rename_consent(&id, &name).map_err(|e| match e {
+            Refusal::Io(e) => ApiError::internal(e),
+            _ => no_consent(&id),
+        })
+    })
+    .await?;
+    Ok(Json(consent_object(&consent)))
+}
+
+/// `DELETE /v1/audio/voice_consents/{id}`: the consent, its recording, and every voice made
+/// under it, with their samples.
+async fn delete_consent(
+    Extension(voices): Extension<Arc<Voices>>,
+    Path(id): Path<String>,
+) -> Result<Json<Value>, ApiError> {
+    let id = blocking(move || match voices.delete_consent(&id)? {
+        true => Ok(id),
+        false => Err(no_consent(&id)),
+    })
+    .await?;
+    Ok(Json(
+        json!({"id": id, "deleted": true, "object": "audio.voice_consent"}),
+    ))
+}
+
+/// `POST /v1/audio/voices`, multipart: `name`, `consent` (a consent's id) and `audio_sample`,
+/// the same speaker, as OpenAI's; `type`, if sent, must be `audio_sample`. VoxBridge's
+/// extension fields `transcript`, what the sample says, and `language`, its ISO 639-1 code,
+/// let a model follow the sample more closely; one needs the other.
+async fn create_voice(
+    Extension(voices): Extension<Arc<Voices>>,
+    mut multipart: Multipart,
+) -> Result<Json<Value>, ApiError> {
+    let (mut name, mut consent, mut file) = (None, None, None);
+    let (mut transcript, mut language) = (None, None);
+    while let Some(field) = multipart.next_field().await? {
+        match field.name().unwrap_or_default() {
+            "name" => name = Some(field.text().await?),
+            "consent" => consent = Some(field.text().await?),
+            "audio_sample" => file = Some(field.bytes().await?),
+            "transcript" => transcript = Some(field.text().await?).filter(|t| !t.trim().is_empty()),
+            "language" => language = Some(field.text().await?).filter(|l| !l.is_empty()),
+            "type" => {
+                let kind = field.text().await?;
+                if kind != "audio_sample" {
+                    return Err(ApiError::invalid(
+                        "type",
+                        format!(
+                            "`type` `{kind}` is not supported; voices are made from audio samples"
+                        ),
+                    ));
+                }
+            }
+            _ => {}
+        }
+    }
+    let name = label(name)?;
+    let consent = consent.ok_or_else(|| ApiError::invalid("consent", "missing `consent`"))?;
+    let transcript = match (transcript, language) {
+        (None, None) => None,
+        (Some(text), Some(language)) => {
+            if text.chars().count() > voices::MAX_TRANSCRIPT_CHARS {
+                return Err(ApiError::invalid(
+                    "transcript",
+                    format!(
+                        "`transcript` is longer than {} characters",
+                        voices::MAX_TRANSCRIPT_CHARS
+                    ),
+                ));
+            }
+            if !(2..=3).contains(&language.len())
+                || !language.bytes().all(|b| b.is_ascii_lowercase())
+            {
+                return Err(ApiError::invalid(
+                    "language",
+                    "`language` must be an ISO 639-1 code, such as `hi`",
+                ));
+            }
+            Some((text, language))
+        }
+        (Some(_), None) => {
+            return Err(ApiError::invalid(
+                "language",
+                "`transcript` needs `language`",
+            ));
+        }
+        (None, Some(_)) => {
+            return Err(ApiError::invalid(
+                "transcript",
+                "`language` needs `transcript`",
+            ));
+        }
+    };
+    let samples = recording(file, "audio_sample", SAMPLE_SECONDS).await?;
+    let voice = blocking(move || {
+        let transcript = transcript.as_ref().map(|(t, l)| (t.as_str(), l.as_str()));
+        voices
+            .create_voice(&name, &consent, &samples, transcript)
+            .map_err(|e| match e {
+                Refusal::NotFound | Refusal::NoConsent => {
+                    ApiError::invalid("consent", format!("consent `{consent}` does not exist"))
+                }
+                Refusal::Full => full("voices"),
+                Refusal::Io(e) => ApiError::internal(e),
+            })
+    })
+    .await?;
+    Ok(Json(voice_object(&voice)))
+}
+
+/// `DELETE /v1/audio/voices/{id}`: the voice and its sample. Its consent stays, as OpenAI's
+/// does; deleting the consent deletes its voices too.
+async fn delete_voice(
+    Extension(voices): Extension<Arc<Voices>>,
+    Path(id): Path<String>,
+) -> Result<Json<Value>, ApiError> {
+    let id = blocking(move || match voices.delete_voice(&id)? {
+        true => Ok(id),
+        false => Err(ApiError::not_found(
+            "voice_id",
+            "voice_not_found",
+            format!("voice `{id}` does not exist"),
+        )),
+    })
+    .await?;
+    Ok(Json(
+        json!({"id": id, "deleted": true, "object": "audio.voice.deleted"}),
+    ))
+}
+
+/// Run store work, which touches the disk, off the async threads.
+async fn blocking<T: Send + 'static>(
+    work: impl FnOnce() -> Result<T, ApiError> + Send + 'static,
+) -> Result<T, ApiError> {
+    tokio::task::spawn_blocking(work)
+        .await
+        .map_err(ApiError::internal)?
 }
 
 fn find_model<'a>(models: &'a ModelManager, id: &str) -> Result<&'a Manifest, ApiError> {
@@ -297,6 +675,7 @@ impl SpeechFormat {
 /// the worker produces it.
 async fn speak(
     State(models): State<Arc<ModelManager>>,
+    Extension(voices): Extension<Arc<Voices>>,
     body: Result<Json<SpeechBody>, JsonRejection>,
 ) -> Result<Response, ApiError> {
     let Json(body) = body?;
@@ -311,13 +690,26 @@ async fn speak(
             format!("`input` is longer than {MAX_SPEECH_CHARS} characters"),
         ));
     }
+    // A stored voice is named by its id, as OpenAI's custom voices are; any other name is one of
+    // the model's own.
     let (Voice::Name(voice) | Voice::Id { id: voice }) = &body.voice;
-    let voice = manifest.voice(voice).ok_or_else(|| {
-        ApiError::invalid(
+    let stored = voice.starts_with("voice_");
+    if stored && !clones(manifest) {
+        return Err(ApiError::invalid(
             "voice",
-            format!("model `{id}` has no voice `{voice}`; GET /v1/audio/voices lists them"),
-        )
-    })?;
+            format!("model `{id}` cannot speak in a stored voice; use one of its own"),
+        ));
+    }
+    let preset = if stored {
+        None
+    } else {
+        Some(manifest.voice(voice).ok_or_else(|| {
+            ApiError::invalid(
+                "voice",
+                format!("model `{id}` has no voice `{voice}`; GET /v1/audio/voices lists them"),
+            )
+        })?)
+    };
     if let Some(language) = &body.language
         && !manifest.languages.contains(language)
     {
@@ -390,10 +782,47 @@ async fn speak(
         ));
     }
 
+    // The stored voice last: its consent is checked, and the synthesis audited, only for a request
+    // that is otherwise sound. A voice that is gone, or whose consent is, is refused here, before
+    // any worker starts.
+    let reference = if stored {
+        let (voice, voices) = (voice.clone(), voices.clone());
+        let found = blocking(move || {
+            voices.reference(&voice).map_err(|e| match e {
+                Refusal::NotFound | Refusal::Full => ApiError::not_found(
+                    "voice",
+                    "voice_not_found",
+                    format!("voice `{voice}` does not exist"),
+                ),
+                Refusal::NoConsent => ApiError::invalid(
+                    "voice",
+                    format!("voice `{voice}` has no complete consent record; it cannot be used"),
+                ),
+                Refusal::Io(e) => ApiError::internal(e),
+            })
+        })
+        .await?;
+        if let Some(language) = &found.voice.language
+            && !manifest.languages.contains(language)
+        {
+            return Err(ApiError::invalid(
+                "voice",
+                format!("model `{id}` does not list the voice's language `{language}`"),
+            ));
+        }
+        Some(found)
+    } else {
+        None
+    };
+
     let (worker, in_use) = models
         .text_to_speech(id)
         .await
         .map_err(ApiError::unavailable)?;
+    if let Some(reference) = &reference {
+        let (voice, model, voices) = (reference.voice.clone(), id.clone(), voices.clone());
+        blocking(move || Ok(voices.record_synthesis(&voice, &model)?)).await?;
+    }
     // Only now that the request has its turn, so requests waiting for one hold no process.
     // Killed on drop; `stream_speech` kills and reaps it.
     let encoder = encoder
@@ -410,9 +839,14 @@ async fn speak(
     let speech = Speech {
         model: id,
         input: &body.input,
-        voice,
+        voice: preset,
         language: body.language.as_deref(),
         instructions,
+        reference: reference.as_ref().map(|r| Reference {
+            audio: base64(&r.pcm),
+            text: r.voice.transcript.as_deref(),
+            language: r.voice.language.as_deref(),
+        }),
     };
     let response = worker.speech(&speech).await.map_err(|e| match e {
         SpeechError::Rejected(message) => ApiError::invalid("input", message),
@@ -762,6 +1196,16 @@ impl ApiError {
         }
     }
 
+    fn not_found(param: &'static str, code: &'static str, message: String) -> Self {
+        Self {
+            status: StatusCode::NOT_FOUND,
+            message,
+            param: Some(param),
+            code: Some(code),
+            retry_after: false,
+        }
+    }
+
     fn invalid(param: &'static str, message: impl Into<String>) -> Self {
         Self {
             status: StatusCode::BAD_REQUEST,
@@ -838,6 +1282,12 @@ impl From<JsonRejection> for ApiError {
     }
 }
 
+impl From<std::io::Error> for ApiError {
+    fn from(error: std::io::Error) -> Self {
+        Self::internal(error)
+    }
+}
+
 impl From<AudioError> for ApiError {
     fn from(error: AudioError) -> Self {
         let status = match error {
@@ -894,15 +1344,16 @@ mod tests {
     /// The one web page origin the test servers allow.
     const ALLOWED: &str = "http://localhost:5173";
 
-    /// Serve stand-in models on a free port; returns the base URL.
-    async fn serve(models: Arc<ModelManager>) -> String {
+    /// Serve stand-in models on a free port, with a voice store in `data`; returns the base URL.
+    async fn serve(models: Arc<ModelManager>, data: &std::path::Path) -> String {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let bound = listener.local_addr().unwrap();
         let access = Access {
             bound,
             origins: vec![ALLOWED.to_owned()],
         };
-        tokio::spawn(async move { axum::serve(listener, router(models, access)).await });
+        let voices = Arc::new(Voices::open(data).unwrap());
+        tokio::spawn(async move { axum::serve(listener, router(models, voices, access)).await });
         format!("http://{bound}")
     }
 
@@ -922,7 +1373,7 @@ mod tests {
     ) -> (Standins, Arc<ModelManager>, String) {
         let (standins, registry) = Standins::with_fields(name, models, fields);
         let models = Arc::new(ModelManager::new(registry, 100, standins.dir.clone()));
-        let base = serve(models.clone()).await;
+        let base = serve(models.clone(), &standins.dir.join("data")).await;
         (standins, models, base)
     }
 
@@ -1533,5 +1984,622 @@ mod tests {
                 ]))
                 .is_err()
         );
+    }
+
+    // Stored voices and their consent.
+
+    const CLONES: &str = r#"capabilities = { voice_cloning = "native" }"#;
+
+    /// `seconds` of a tone at 24 kHz, as 16-bit WAV, at `level` of full scale.
+    fn recording(seconds: f32, level: f32) -> Vec<u8> {
+        let spec = hound::WavSpec {
+            channels: 1,
+            sample_rate: 24_000,
+            bits_per_sample: 16,
+            sample_format: hound::SampleFormat::Int,
+        };
+        let mut file = std::io::Cursor::new(Vec::new());
+        let mut writer = hound::WavWriter::new(&mut file, spec).unwrap();
+        for i in 0..(seconds * 24_000.0) as u32 {
+            let t = i as f32 / 24_000.0;
+            let s = (2.0 * std::f32::consts::PI * 220.0 * t).sin() * level * 32767.0;
+            writer.write_sample(s as i16).unwrap();
+        }
+        writer.finalize().unwrap();
+        file.into_inner()
+    }
+
+    /// A multipart form of `(name, value, is a file)`.
+    async fn upload(base: &str, path: &str, fields: &[(&str, &[u8], bool)]) -> reqwest::Response {
+        let mut body = Vec::new();
+        for (name, value, file) in fields {
+            let filename = if *file { "; filename=\"a.wav\"" } else { "" };
+            body.extend(
+                format!("--x\r\nContent-Disposition: form-data; name=\"{name}\"{filename}\r\n\r\n")
+                    .bytes(),
+            );
+            body.extend(*value);
+            body.extend(b"\r\n");
+        }
+        body.extend(b"--x--\r\n");
+        reqwest::Client::new()
+            .post(format!("{base}{path}"))
+            .header(header::CONTENT_TYPE, "multipart/form-data; boundary=x")
+            .body(body)
+            .send()
+            .await
+            .unwrap()
+    }
+
+    async fn new_consent(base: &str) -> String {
+        let response = upload(
+            base,
+            "/v1/audio/voice_consents",
+            &[
+                ("name", b"Asha", false),
+                ("language", b"en-IN", false),
+                ("recording", &recording(2.0, 0.3), true),
+            ],
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let consent: Value = response.json().await.unwrap();
+        consent["id"].as_str().unwrap().to_owned()
+    }
+
+    async fn new_voice(base: &str, consent: &str, extra: &[(&str, &[u8], bool)]) -> Response2 {
+        let sample = recording(4.0, 0.3);
+        let mut fields = vec![
+            ("name", &b"Asha"[..], false),
+            ("consent", consent.as_bytes(), false),
+            ("audio_sample", &sample[..], true),
+        ];
+        fields.extend_from_slice(extra);
+        let response = upload(base, "/v1/audio/voices", &fields).await;
+        let status = response.status();
+        (status, response.json().await.unwrap())
+    }
+
+    type Response2 = (StatusCode, Value);
+
+    /// The stand-in's line for the last request's reference. It is written before any audio,
+    /// so it is there once the response has started.
+    fn last_reference(standins: &Standins) -> String {
+        let events = standins.events("tone");
+        let last = events.lines().rfind(|l| l.starts_with("reference "));
+        last.unwrap_or_default().to_owned()
+    }
+
+    fn json_keys(value: &Value) -> Vec<&str> {
+        let mut keys: Vec<_> = value
+            .as_object()
+            .unwrap()
+            .keys()
+            .map(String::as_str)
+            .collect();
+        keys.sort_unstable();
+        keys
+    }
+
+    async fn get_json(base: &str, path: &str) -> (StatusCode, Value) {
+        let response = reqwest::get(format!("{base}{path}")).await.unwrap();
+        (response.status(), response.json().await.unwrap())
+    }
+
+    async fn delete(base: &str, path: &str) -> (StatusCode, Value) {
+        let response = reqwest::Client::new()
+            .delete(format!("{base}{path}"))
+            .send()
+            .await
+            .unwrap();
+        (response.status(), response.json().await.unwrap())
+    }
+
+    /// The audit log's events, in order.
+    fn audit(data: &std::path::Path) -> Vec<Value> {
+        std::fs::read_to_string(data.join("audit.log"))
+            .unwrap_or_default()
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect()
+    }
+
+    /// Every file under `dir`, relative to it.
+    fn files(dir: &std::path::Path) -> Vec<String> {
+        let mut found = Vec::new();
+        let mut pending = vec![dir.to_owned()];
+        while let Some(at) = pending.pop() {
+            for entry in std::fs::read_dir(&at).unwrap() {
+                let path = entry.unwrap().path();
+                if path.is_dir() {
+                    pending.push(path);
+                } else {
+                    found.push(path.strip_prefix(dir).unwrap().display().to_string());
+                }
+            }
+        }
+        found.sort();
+        found
+    }
+
+    #[tokio::test]
+    async fn a_stored_voice_is_made_under_a_consent_and_spoken_in() {
+        let (standins, models, base) =
+            server_with("gateway-clone", &[("tone", 10, &[])], CLONES).await;
+        let data = standins.dir.join("data");
+        let consent = new_consent(&base).await;
+        let (status, voice) = new_voice(
+            &base,
+            &consent,
+            &[
+                ("transcript", "Hello there.".as_bytes(), false),
+                ("language", b"en", false),
+            ],
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{voice}");
+        // OpenAI's `Voice`: no consent, transcript or audio in it.
+        assert_eq!(
+            json_keys(&voice),
+            ["created_at", "id", "name", "object", "type"]
+        );
+        assert_eq!(voice["object"], "audio.voice");
+        assert_eq!(voice["type"], "audio_sample");
+        let id = voice["id"].as_str().unwrap().to_owned();
+
+        // Listed among the voices, after the model's own and told apart from them.
+        let (_, listed) = get_json(&base, "/v1/audio/voices?model=tone").await;
+        let listed = listed["data"].as_array().unwrap();
+        assert_eq!(listed.len(), 4);
+        assert!(
+            listed[..3]
+                .iter()
+                .all(|v| v["object"] == "voice" && v["model"] == "tone")
+        );
+        assert_eq!(listed[3], voice);
+        let (_, every) = get_json(&base, "/v1/audio/voices").await;
+        assert_eq!(every["data"].as_array().unwrap().len(), 4);
+
+        // Spoken in, by id in either of OpenAI's forms: the worker gets the sample (four seconds
+        // of 16-bit PCM at 24 kHz) and its transcript, and no voice name.
+        for named in [json!({"id": id}), json!(id)] {
+            let body =
+                json!({"model": "tone", "input": "hi", "voice": named, "response_format": "pcm"});
+            let response = speak(&base, body).await;
+            assert_eq!(response.status(), StatusCode::OK);
+            assert_eq!(response.bytes().await.unwrap().len(), 48_000);
+        }
+        let events = standins.events("tone");
+        assert_eq!(
+            events
+                .matches("reference [192000, \"Hello there.\", \"en\"]")
+                .count(),
+            2,
+            "{events}"
+        );
+        // A voice of the model's own sends none.
+        speak(&base, tone(json!({"response_format": "pcm"})))
+            .await
+            .bytes()
+            .await
+            .unwrap();
+        assert_eq!(last_reference(&standins), "reference null");
+
+        let audited: Vec<_> = audit(&data)
+            .iter()
+            .map(|l| (l["event"].as_str().unwrap().to_owned(), l["model"].clone()))
+            .collect();
+        assert_eq!(
+            audited,
+            [
+                ("consent.created".to_owned(), Value::Null),
+                ("voice.created".to_owned(), Value::Null),
+                ("speech.cloned".to_owned(), json!("tone")),
+                ("speech.cloned".to_owned(), json!("tone")),
+            ]
+        );
+
+        // Deleting the consent takes the voice with it: it can no longer be spoken in, and no
+        // file of the speaker is left.
+        let (status, deleted) = delete(&base, &format!("/v1/audio/voice_consents/{consent}")).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(
+            deleted,
+            json!({"id": consent, "deleted": true, "object": "audio.voice_consent"})
+        );
+        let response = speak(
+            &base,
+            json!({"model": "tone", "input": "hi", "voice": {"id": id}}),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::NOT_FOUND);
+        assert_eq!(files(&data), ["audit.log"]);
+        let (_, listed) = get_json(&base, "/v1/audio/voices?model=tone").await;
+        assert_eq!(listed["data"].as_array().unwrap().len(), 3);
+        models.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn consents_are_listed_read_renamed_and_deleted_in_openais_shapes() {
+        let (standins, _models, base) =
+            server_with("gateway-consents", &[("tone", 10, &[])], CLONES).await;
+        let (first, second) = (new_consent(&base).await, new_consent(&base).await);
+        let (status, one) = get_json(&base, &format!("/v1/audio/voice_consents/{first}")).await;
+        assert_eq!(status, StatusCode::OK);
+        // No recording in any response.
+        assert_eq!(
+            json_keys(&one),
+            ["created_at", "id", "language", "name", "object"]
+        );
+        assert_eq!(
+            (&one["object"], &one["language"]),
+            (&json!("audio.voice_consent"), &json!("en-IN"))
+        );
+
+        let (_, page) = get_json(&base, "/v1/audio/voice_consents?limit=1").await;
+        assert_eq!(page["data"].as_array().unwrap().len(), 1);
+        assert_eq!(page["has_more"], true);
+        let after = page["last_id"].as_str().unwrap().to_owned();
+        let (_, rest) = get_json(&base, &format!("/v1/audio/voice_consents?after={after}")).await;
+        assert_eq!(rest["has_more"], false);
+        let mut ids = vec![after, rest["data"][0]["id"].as_str().unwrap().to_owned()];
+        ids.sort();
+        let mut made = vec![first.clone(), second.clone()];
+        made.sort();
+        assert_eq!(ids, made);
+        let (status, _) = get_json(&base, "/v1/audio/voice_consents?limit=101").await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+
+        let renamed = reqwest::Client::new()
+            .post(format!("{base}/v1/audio/voice_consents/{first}"))
+            .json(&json!({"name": "Asha K."}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(renamed.status(), StatusCode::OK);
+        let renamed: Value = renamed.json().await.unwrap();
+        assert_eq!(
+            (&renamed["name"], &renamed["language"]),
+            (&json!("Asha K."), &json!("en-IN"))
+        );
+
+        assert_eq!(
+            delete(&base, &format!("/v1/audio/voice_consents/{first}"))
+                .await
+                .0,
+            StatusCode::OK
+        );
+        for path in [
+            format!("/v1/audio/voice_consents/{first}"),
+            "/v1/audio/voice_consents/cons_..%2F..%2Fvoices".to_owned(),
+        ] {
+            let (status, body) = get_json(&base, &path).await;
+            assert_eq!(status, StatusCode::NOT_FOUND, "{path}");
+            assert_eq!(body["error"]["code"], "consent_not_found");
+            assert_eq!(
+                delete(&base, &path).await.0,
+                StatusCode::NOT_FOUND,
+                "{path}"
+            );
+        }
+        // A voice is deleted alone; its consent stays, as OpenAI's does.
+        let (_, voice) = new_voice(&base, &second, &[]).await;
+        let voice = voice["id"].as_str().unwrap();
+        let (status, deleted) = delete(&base, &format!("/v1/audio/voices/{voice}")).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(
+            deleted,
+            json!({"id": voice, "deleted": true, "object": "audio.voice.deleted"})
+        );
+        assert_eq!(
+            delete(&base, &format!("/v1/audio/voices/{voice}")).await.0,
+            StatusCode::NOT_FOUND
+        );
+        assert_eq!(
+            get_json(&base, &format!("/v1/audio/voice_consents/{second}"))
+                .await
+                .0,
+            StatusCode::OK
+        );
+        drop(standins);
+    }
+
+    /// Each refusal comes before any worker starts. Fails if a check is removed: the request
+    /// would reach the stand-in.
+    #[tokio::test]
+    async fn a_voice_without_consent_or_a_model_that_cannot_clone_is_refused_first() {
+        let (standins, models, base) =
+            server_with("gateway-refuse", &[("tone", 10, &[])], CLONES).await;
+        let data = standins.dir.join("data");
+        let speak_in = async |voice: &str| {
+            let body = json!({"model": "tone", "input": "hi", "voice": {"id": voice}});
+            let response = speak(&base, body).await;
+            let status = response.status();
+            (status, response.json::<Value>().await.unwrap())
+        };
+
+        // No such voice.
+        let unknown = format!("voice_{}", "0".repeat(32));
+        for voice in [unknown.as_str(), "voice_../../consents"] {
+            let (status, body) = speak_in(voice).await;
+            assert_eq!(status, StatusCode::NOT_FOUND, "{voice}");
+            assert_eq!(body["error"]["code"], "voice_not_found");
+        }
+
+        // A voice whose consent recording is gone from disk.
+        let consent = new_consent(&base).await;
+        let (_, voice) = new_voice(&base, &consent, &[]).await;
+        let voice = voice["id"].as_str().unwrap().to_owned();
+        let evidence = data.join("consents").join(&consent).join("recording.wav");
+        let kept = std::fs::read(&evidence).unwrap();
+        std::fs::remove_file(&evidence).unwrap();
+        let (status, body) = speak_in(&voice).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert!(
+            body["error"]["message"]
+                .as_str()
+                .unwrap()
+                .contains("consent"),
+            "{body}"
+        );
+        std::fs::write(&evidence, kept).unwrap();
+
+        // A deleted voice.
+        delete(&base, &format!("/v1/audio/voices/{voice}")).await;
+        assert_eq!(speak_in(&voice).await.0, StatusCode::NOT_FOUND);
+
+        // A voice made in a language the model does not list.
+        let (_, foreign) = new_voice(
+            &base,
+            &consent,
+            &[
+                ("transcript", b"Bonjour.", false),
+                ("language", b"fr", false),
+            ],
+        )
+        .await;
+        let (status, body) = speak_in(foreign["id"].as_str().unwrap()).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert!(
+            body["error"]["message"].as_str().unwrap().contains("`fr`"),
+            "{body}"
+        );
+
+        // A voice whose consent is deleted.
+        let (_, kept_voice) = new_voice(&base, &consent, &[]).await;
+        delete(&base, &format!("/v1/audio/voice_consents/{consent}")).await;
+        assert_eq!(
+            speak_in(kept_voice["id"].as_str().unwrap()).await.0,
+            StatusCode::NOT_FOUND
+        );
+
+        assert!(standins.pids("tone").is_empty(), "a worker started");
+        assert!(audit(&data).iter().all(|l| l["event"] != "speech.cloned"));
+        models.shutdown().await;
+
+        // A model that does not declare cloning, with a sound voice and consent.
+        let (standins, models, base) = server("gateway-refuse-plain", &[("tone", 10, &[])]).await;
+        let consent = new_consent(&base).await;
+        let (_, voice) = new_voice(&base, &consent, &[]).await;
+        let voice = voice["id"].as_str().unwrap();
+        let response = speak(
+            &base,
+            json!({"model": "tone", "input": "hi", "voice": {"id": voice}}),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        let body: Value = response.json().await.unwrap();
+        assert!(
+            body["error"]["message"]
+                .as_str()
+                .unwrap()
+                .contains("stored voice"),
+            "{body}"
+        );
+        // Nor does it list stored voices as its own.
+        let (_, listed) = get_json(&base, "/v1/audio/voices?model=tone").await;
+        assert_eq!(listed["data"].as_array().unwrap().len(), 3);
+        assert!(standins.pids("tone").is_empty(), "a worker started");
+        models.shutdown().await;
+    }
+
+    /// There is no way to have a model clone audio the request itself carries: fields that
+    /// would carry it are not part of the request the worker gets.
+    #[tokio::test]
+    async fn audio_sent_with_a_speech_request_is_never_cloned() {
+        let (standins, models, base) =
+            server_with("gateway-inline", &[("tone", 10, &[])], CLONES).await;
+        let pcm = base64(&vec![0x10; 48_000]);
+        for extra in [
+            json!({"reference": {"audio": pcm, "text": "hi", "language": "en"}}),
+            json!({"ref_audio": pcm, "ref_text": "hi"}),
+            json!({"audio_sample": pcm, "consent": "cons_x"}),
+            json!({"voice": {"id": "Tone", "reference": {"audio": pcm}}}),
+            json!({"voice": {"id": "Tone", "audio_sample": pcm}}),
+            json!({"extra_body": {"reference": {"audio": pcm}}}),
+        ] {
+            let mut body = tone(extra.clone());
+            body["response_format"] = json!("pcm");
+            let response = speak(&base, body).await;
+            assert_eq!(response.status(), StatusCode::OK, "{extra}");
+            response.bytes().await.unwrap();
+            assert_eq!(last_reference(&standins), "reference null", "{extra}");
+        }
+        // A stored voice's id with audio of its own beside it: not found, nothing started.
+        let unknown = format!("voice_{}", "1".repeat(32));
+        let response = speak(
+            &base,
+            json!({"model": "tone", "input": "hi", "voice": {"id": unknown, "audio": pcm}}),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::NOT_FOUND);
+        // Making a voice needs a consent the store holds.
+        let fake = format!("cons_{}", "2".repeat(32));
+        for consent in [fake.as_str(), "", "../consents/x"] {
+            let (status, body) = new_voice(&base, consent, &[]).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{consent}: {body}");
+            assert_eq!(body["error"]["param"], "consent");
+        }
+        let sample = recording(4.0, 0.3);
+        let response = upload(
+            &base,
+            "/v1/audio/voices",
+            &[("name", b"x", false), ("audio_sample", &sample, true)],
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        assert!(files(&standins.dir.join("data")).is_empty());
+        assert!(!standins.events("tone").contains("reference ["));
+        models.shutdown().await;
+    }
+
+    /// Fails if a synthesis in a stored voice, or a new consent, can go unrecorded.
+    #[tokio::test]
+    async fn nothing_is_cloned_or_stored_that_the_audit_log_cannot_record() {
+        let (standins, models, base) =
+            server_with("gateway-unaudited", &[("tone", 10, &[])], CLONES).await;
+        let data = standins.dir.join("data");
+        let consent = new_consent(&base).await;
+        let (_, voice) = new_voice(&base, &consent, &[]).await;
+        // A directory where the log should be: it cannot be appended to.
+        std::fs::remove_file(data.join("audit.log")).unwrap();
+        std::fs::create_dir(data.join("audit.log")).unwrap();
+        let body =
+            json!({"model": "tone", "input": "hi", "voice": voice["id"], "response_format": "pcm"});
+        let response = speak(&base, body).await;
+        assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
+        assert!(!standins.events("tone").contains("reference"), "it spoke");
+        let fields = [
+            ("name", &b"Asha"[..], false),
+            ("language", &b"en"[..], false),
+            ("recording", &recording(2.0, 0.3)[..], true),
+        ];
+        let response = upload(&base, "/v1/audio/voice_consents", &fields).await;
+        assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
+        let (_, listed) = get_json(&base, "/v1/audio/voice_consents").await;
+        assert_eq!(listed["data"].as_array().unwrap().len(), 1);
+        models.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn recordings_are_bounded_decoded_and_never_kept_when_refused() {
+        let (standins, _models, base) =
+            server_with("gateway-uploads", &[("tone", 10, &[])], CLONES).await;
+        let data = standins.dir.join("data");
+        let consent_with = async |name: &[u8], language: &[u8], file: &[u8]| {
+            let fields = [
+                ("name", name, false),
+                ("language", language, false),
+                ("recording", file, true),
+            ];
+            let response = upload(&base, "/v1/audio/voice_consents", &fields).await;
+            let status = response.status();
+            (status, response.json::<Value>().await.unwrap())
+        };
+        let ok = recording(2.0, 0.3);
+        let long_name = "n".repeat(257);
+        for (name, language, file, param) in [
+            (&b"Asha"[..], &b"en"[..], recording(0.5, 0.3), "recording"),
+            (b"Asha", b"en", recording(61.0, 0.3), "recording"),
+            (b"Asha", b"en", recording(2.0, 0.0), "recording"),
+            (b"Asha", b"en", b"not audio at all".to_vec(), "recording"),
+            (b"", b"en", ok.clone(), "name"),
+            (long_name.as_bytes(), b"en", ok.clone(), "name"),
+            (b"Asha", b"", ok.clone(), "language"),
+            (b"Asha", b"en_US", ok.clone(), "language"),
+            (b"Asha", b"../../x", ok.clone(), "language"),
+        ] {
+            let (status, body) = consent_with(name, language, &file).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{param}: {body}");
+            assert_eq!(body["error"]["param"], param, "{body}");
+        }
+        let over = vec![0_u8; MAX_RECORDING_BYTES + 1];
+        let (status, _) = consent_with(b"Asha", b"en", &over).await;
+        assert_eq!(status, StatusCode::PAYLOAD_TOO_LARGE);
+
+        let consent = new_consent(&base).await;
+        for (extra, param) in [
+            (vec![("transcript", &b"Hello."[..], false)], "language"),
+            (vec![("language", &b"en"[..], false)], "transcript"),
+            (
+                vec![
+                    ("transcript", &b"Hello."[..], false),
+                    ("language", &b"EN"[..], false),
+                ],
+                "language",
+            ),
+            (vec![("type", &b"prompt"[..], false)], "type"),
+        ] {
+            let (status, body) = new_voice(&base, &consent, &extra).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+            assert_eq!(body["error"]["param"], param, "{body}");
+        }
+        let short = recording(2.0, 0.3);
+        let fields = [
+            ("name", &b"x"[..], false),
+            ("consent", consent.as_bytes(), false),
+            ("audio_sample", &short[..], true),
+        ];
+        let response = upload(&base, "/v1/audio/voices", &fields).await;
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        // Only the one consent made above is on disk.
+        let kept = files(&data);
+        assert_eq!(kept.len(), 3, "{kept:?}");
+    }
+
+    #[tokio::test]
+    async fn the_voice_routes_refuse_web_pages_and_foreign_hosts() {
+        let (standins, _models, base) =
+            server_with("gateway-voice-access", &[("tone", 10, &[])], CLONES).await;
+        let port = base.rsplit(':').next().unwrap().to_owned();
+        let consent = new_consent(&base).await;
+        let client = reqwest::Client::new();
+        let id = format!("cons_{}", "0".repeat(32));
+        let requests = [
+            client.get(format!("{base}/v1/audio/voice_consents")),
+            client.get(format!("{base}/v1/audio/voice_consents/{consent}")),
+            client.delete(format!("{base}/v1/audio/voice_consents/{consent}")),
+            client
+                .post(format!("{base}/v1/audio/voice_consents/{consent}"))
+                .json(&json!({"name": "x"})),
+            client
+                .post(format!("{base}/v1/audio/voice_consents"))
+                .header(header::CONTENT_TYPE, "multipart/form-data; boundary=x")
+                .body("--x--\r\n"),
+            client
+                .post(format!("{base}/v1/audio/voices"))
+                .header(header::CONTENT_TYPE, "multipart/form-data; boundary=x")
+                .body("--x--\r\n"),
+            client.delete(format!("{base}/v1/audio/voices/voice_{}", &id[5..])),
+        ];
+        for request in requests {
+            for (name, value, code) in [
+                (
+                    header::ORIGIN,
+                    "http://evil.test".to_owned(),
+                    "origin_not_allowed",
+                ),
+                (
+                    header::HOST,
+                    format!("evil.test:{port}"),
+                    "host_not_allowed",
+                ),
+            ] {
+                let response = request
+                    .try_clone()
+                    .unwrap()
+                    .header(name, &value)
+                    .send()
+                    .await
+                    .unwrap();
+                assert_eq!(response.status(), StatusCode::FORBIDDEN);
+                let body: Value = response.json().await.unwrap();
+                assert_eq!(body["error"]["code"], code);
+            }
+        }
+        // The consent is still there, untouched.
+        let (status, _) = get_json(&base, &format!("/v1/audio/voice_consents/{consent}")).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(audit(&standins.dir.join("data")).len(), 1);
     }
 }

@@ -33,12 +33,31 @@ pub struct WorkerAdapter {
 pub struct Speech<'a> {
     pub model: &'a str,
     pub input: &'a str,
-    pub voice: &'a str,
+    /// One of the model's own voices; absent when it speaks in a `reference`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub voice: Option<&'a str>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub language: Option<&'a str>,
     /// How to speak, for a model with the `instructions` capability.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub instructions: Option<&'a str>,
+    /// The voice to speak in, for a model with the `voice_cloning` capability: a stored voice
+    /// whose consent the gateway has checked. Nothing else ever fills it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reference: Option<Reference<'a>>,
+}
+
+/// A stored voice's sample, sent to the worker in the request itself: the worker never reads
+/// the store, and is never given a path.
+#[derive(Serialize)]
+pub struct Reference<'a> {
+    /// Base64 of 16-bit little-endian mono PCM at 24 kHz, whatever the model's own rate.
+    pub audio: String,
+    /// What the sample says, and its ISO 639-1 language, when the voice was made with them.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub text: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub language: Option<&'a str>,
 }
 
 #[derive(Debug)]
