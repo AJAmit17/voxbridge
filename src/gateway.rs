@@ -269,6 +269,16 @@ fn server_limits() -> Value {
         "max_speech_input_chars": MAX_SPEECH_CHARS,
         "max_speech_body_bytes": MAX_SPEECH_BODY_BYTES,
         "max_instructions_chars": MAX_INSTRUCTIONS_CHARS,
+        // Stored voices: the consent recording and voice sample uploads, and the store's bounds.
+        "max_recording_bytes": MAX_RECORDING_BYTES,
+        "min_consent_seconds": CONSENT_SECONDS.0,
+        "max_consent_seconds": CONSENT_SECONDS.1,
+        "min_voice_sample_seconds": SAMPLE_SECONDS.0,
+        "max_voice_sample_seconds": SAMPLE_SECONDS.1,
+        "max_consents": voices::MAX_ENTRIES,
+        "max_voices": voices::MAX_ENTRIES,
+        "max_voice_name_chars": voices::MAX_NAME_CHARS,
+        "max_voice_transcript_chars": voices::MAX_TRANSCRIPT_CHARS,
     })
 }
 
@@ -387,7 +397,10 @@ async fn recording(
     if bytes.len() > MAX_RECORDING_BYTES {
         return Err(ApiError {
             status: StatusCode::PAYLOAD_TOO_LARGE,
-            message: format!("`{field}` is larger than 10 MiB"),
+            message: format!(
+                "`{field}` is larger than {} MiB",
+                MAX_RECORDING_BYTES / (1024 * 1024)
+            ),
             param: Some(field),
             code: None,
             retry_after: false,
@@ -2231,6 +2244,15 @@ mod tests {
                 "max_speech_input_chars": 4096,
                 "max_speech_body_bytes": 65536,
                 "max_instructions_chars": 1000,
+                "max_recording_bytes": 10 * 1024 * 1024,
+                "min_consent_seconds": 1.0,
+                "max_consent_seconds": 60.0,
+                "min_voice_sample_seconds": 3.0,
+                "max_voice_sample_seconds": 30.0,
+                "max_consents": 100,
+                "max_voices": 100,
+                "max_voice_name_chars": 256,
+                "max_voice_transcript_chars": 1000,
             })
         );
         models.shutdown().await;

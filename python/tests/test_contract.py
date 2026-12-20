@@ -816,6 +816,15 @@ def test_models_state_the_server_limits(
         "max_speech_input_chars": 4096,
         "max_speech_body_bytes": 64 * 1024,
         "max_instructions_chars": 1000,
+        "max_recording_bytes": 10 * 1024 * 1024,
+        "min_consent_seconds": 1.0,
+        "max_consent_seconds": 60.0,
+        "min_voice_sample_seconds": 3.0,
+        "max_voice_sample_seconds": 30.0,
+        "max_consents": 100,
+        "max_voices": 100,
+        "max_voice_name_chars": 256,
+        "max_voice_transcript_chars": 1000,
     }
     # The stated limit is the one held to, on a model this platform serves (the upload limit is
     # held in test_a_refused_upload_is_answered_readably).
@@ -823,6 +832,12 @@ def test_models_state_the_server_limits(
         too_long = "x" * (limits["max_speech_input_chars"] + 1)
         standin_client.audio.speech.create(
             **(speech_request(STANDIN) | {"input": too_long})
+        )
+    with pytest.raises(openai.BadRequestError, match="recording"):
+        standin_client.audio.voice_consents.create(
+            name="x",
+            language="en",
+            recording=("c.wav", tone_wav(limits["min_consent_seconds"] / 2)),
         )
 
 
