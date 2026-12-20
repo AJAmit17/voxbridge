@@ -29,6 +29,11 @@ pub struct Manifest {
     /// Named voices a text-to-speech model ships with.
     #[serde(default)]
     pub voices: Vec<String>,
+    /// Longest audio a speech-to-text model takes, in seconds; longer uploads are refused.
+    pub max_audio_seconds: Option<f64>,
+    /// Set by [`Registry::opt_in`]: an experimental model is served only once opted in.
+    #[serde(skip)]
+    opted_in: bool,
 }
 
 #[derive(Debug, Deserialize, Serialize)]
@@ -69,8 +74,12 @@ pub enum Mark {
 pub struct Backend {
     pub platform: Platform,
     pub runtime: Runtime,
-    /// Weights file inside the repository, for a model the core runs itself.
+    /// Weights file inside the repository, for a model whisper.cpp runs.
     pub file: Option<String>,
+    /// Every file an ONNX Runtime model needs from the repository: graphs, their external
+    /// weight files, and data such as vocabularies.
+    #[serde(default)]
+    pub files: Vec<String>,
     /// How to start a worker process for this model: program and arguments, run from the
     /// directory above the models directory. `{port}` becomes the loopback port the worker
     /// must listen on, `{repository}` and `{revision}` the manifest's own fields.
@@ -109,6 +118,10 @@ pub enum Runtime {
     /// A process of its own that serves the OpenAI audio API on loopback.
     #[serde(rename = "worker")]
     Worker,
+    // ponytail: the one ONNX Runtime adapter is IndicConformer's; a second ONNX model family
+    // needs a field naming its adapter.
+    #[serde(rename = "onnxruntime")]
+    OnnxRuntime,
 }
 
 /// Numbers from a run on the backend's platform; each is absent until measured.
@@ -161,21 +174,40 @@ impl Manifest {
             !(self.license.gated && self.class == Class::Default),
             "field `class`: a gated model must be `experimental`, not `default`"
         );
+        // Joined onto the cache path: a weights file must stay inside the repository's snapshot.
+        let inside_repository = |file: &str| {
+            !file.is_empty()
+                && !file.starts_with(['/', '\\'])
+                && file.split(['/', '\\']).all(|c| c != "..")
+        };
         for backend in &self.backends {
+            ensure!(
+                backend.files.is_empty() || backend.runtime == Runtime::OnnxRuntime,
+                "field `backends.files`: only an onnxruntime backend lists files"
+            );
             match backend.runtime {
                 Runtime::WhisperCpp => {
                     ensure!(
                         backend.command.is_none(),
                         "field `backends.command`: a whisper.cpp backend runs in the core"
                     );
-                    // Joined onto the cache path: it must stay inside the repository's snapshot.
                     let file = backend.file.as_deref().unwrap_or_default();
                     ensure!(
-                        !file.is_empty()
-                            && !file.starts_with(['/', '\\'])
-                            && file.split(['/', '\\']).all(|c| c != ".."),
+                        inside_repository(file),
                         "field `backends.file`: expected a relative path inside the repository, got `{file}`"
                     );
+                }
+                Runtime::OnnxRuntime => {
+                    ensure!(
+                        backend.command.is_none() && backend.file.is_none(),
+                        "field `backends`: an onnxruntime backend runs in the core and lists `files`"
+                    );
+                    ensure!(!backend.files.is_empty(), "field `backends.files`: empty");
+                    if let Some(file) = backend.files.iter().find(|f| !inside_repository(f)) {
+                        bail!(
+                            "field `backends.files`: expected relative paths inside the repository, got `{file}`"
+                        );
+                    }
                 }
                 Runtime::Worker => {
                     ensure!(
@@ -199,10 +231,28 @@ impl Manifest {
         self.tasks.contains(&task)
     }
 
-    /// The backend for the platform this server runs on, if the model has run here.
+    /// The backend for the platform this server runs on, if the model has run here and, when
+    /// experimental, was opted in.
     pub fn backend_here(&self) -> Option<&Backend> {
+        if self.class == Class::Experimental && !self.opted_in {
+            return None;
+        }
         let here = Platform::current()?;
         self.backends.iter().find(|b| b.platform == here)
+    }
+
+    /// Why this server will not serve the model, or `None` when it will.
+    pub fn unavailable_here(&self) -> Option<String> {
+        if self.backend_here().is_some() {
+            None
+        } else if self.class == Class::Experimental && !self.opted_in {
+            Some(format!(
+                "`{}` is experimental; start the server with `--experimental {}` to use it",
+                self.id, self.id
+            ))
+        } else {
+            Some("the model has not been run on this server's platform".to_owned())
+        }
     }
 
     /// The voice named `name`, in the manifest's spelling. Names match without regard to case.
@@ -258,6 +308,22 @@ impl Registry {
 
     pub fn get(&self, id: &str) -> Option<&Manifest> {
         self.models.get(id)
+    }
+
+    /// Serve the experimental models `ids`, which the user asked for by name.
+    pub fn opt_in(&mut self, ids: &[String]) -> anyhow::Result<()> {
+        for id in ids {
+            let manifest = self
+                .models
+                .get_mut(id)
+                .with_context(|| format!("--experimental {id}: no such model"))?;
+            ensure!(
+                manifest.class == Class::Experimental,
+                "--experimental {id}: the model is not experimental and needs no opt-in"
+            );
+            manifest.opted_in = true;
+        }
+        Ok(())
     }
 
     /// Manifests in id order.
@@ -378,6 +444,9 @@ mod tests {
         .unwrap();
         assert!(registry.get("whisper-tiny").is_some());
         assert!(registry.get("whisper-large-v3-turbo").is_some());
+        let conformer = registry.get("indic-conformer-600m").unwrap();
+        assert_eq!(conformer.backends[0].runtime, Runtime::OnnxRuntime);
+        assert!(!conformer.capabilities.contains_key("language_detection"));
         let maya = registry.get("maya2-native").unwrap();
         assert!(maya.has_task(Task::Tts));
         assert_eq!(maya.voice("ahana"), Some("Ahana"));
@@ -433,5 +502,84 @@ mod tests {
         );
         let err = Manifest::parse(&native).unwrap_err().to_string();
         assert!(err.contains("`backends.command`"), "{err}");
+    }
+
+    const ONNX: &str = r#"
+        id = "conformer"
+        repository = "owner/conformer"
+        revision = "5359861c739e955e79d9a303bcbc70fb988958b1"
+        class = "experimental"
+        tasks = ["stt"]
+        languages = ["hi"]
+        max_audio_seconds = 60
+        license = { code = "MIT", weights = "MIT", gated = true }
+
+        [[backends]]
+        platform = "macos-arm64"
+        runtime = "onnxruntime"
+        files = ["assets/encoder.onnx", "assets/layers.0.weight"]
+    "#;
+
+    #[test]
+    fn parses_an_onnxruntime_backend() {
+        let m = Manifest::parse(ONNX).unwrap();
+        assert_eq!(m.backends[0].runtime, Runtime::OnnxRuntime);
+        assert_eq!(m.backends[0].files.len(), 2);
+        assert_eq!(m.max_audio_seconds, Some(60.0));
+    }
+
+    #[test]
+    fn rejects_onnxruntime_files_outside_the_repository() {
+        for file in [
+            "../../../../../.zshrc",
+            "/etc/passwd",
+            "\\\\server\\x",
+            "a/../../b",
+            "",
+        ] {
+            let text = ONNX.replace("\"assets/layers.0.weight\"", &format!("{file:?}"));
+            let err = Manifest::parse(&text).unwrap_err().to_string();
+            assert!(err.contains("`backends.files`"), "{file}: {err}");
+        }
+        let none = ONNX.replace(
+            r#"files = ["assets/encoder.onnx", "assets/layers.0.weight"]"#,
+            "",
+        );
+        assert!(Manifest::parse(&none).is_err());
+        let both = ONNX.replace(
+            "runtime = \"onnxruntime\"",
+            "runtime = \"onnxruntime\"\nfile = \"x\"",
+        );
+        assert!(Manifest::parse(&both).is_err());
+        let whisper = VALID.replace(
+            "file = \"ggml-tiny.bin\"",
+            "file = \"ggml-tiny.bin\"\nfiles = [\"x\"]",
+        );
+        let err = Manifest::parse(&whisper).unwrap_err().to_string();
+        assert!(err.contains("`backends.files`"), "{err}");
+    }
+
+    #[test]
+    fn an_experimental_model_is_served_only_once_opted_in() {
+        let dir = std::env::temp_dir().join(format!("voxbridge-optin-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("conformer.toml"), ONNX).unwrap();
+        std::fs::write(dir.join("whisper.toml"), VALID).unwrap();
+        let mut registry = Registry::load(&dir).unwrap();
+        std::fs::remove_dir_all(&dir).unwrap();
+
+        let here = Platform::current() == Some(Platform::MacosArm64);
+        let conformer = registry.get("conformer").unwrap();
+        assert!(conformer.backend_here().is_none());
+        let reason = conformer.unavailable_here().unwrap();
+        assert!(reason.contains("--experimental conformer"), "{reason}");
+
+        for wrong in ["nope", "whisper-tiny"] {
+            assert!(registry.opt_in(&[wrong.to_owned()]).is_err(), "{wrong}");
+        }
+        registry.opt_in(&["conformer".to_owned()]).unwrap();
+        let conformer = registry.get("conformer").unwrap();
+        assert_eq!(conformer.backend_here().is_some(), here);
+        assert_eq!(conformer.unavailable_here().is_none(), here);
     }
 }

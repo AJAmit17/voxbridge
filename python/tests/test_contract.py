@@ -6,8 +6,13 @@ Starts the built `voxbridge serve` on a free loopback port and talks to it with 
 (comma-separated, default none: each starts a worker and loads the model); cargo features for
 the build from `VOXBRIDGE_FEATURES`, for example `metal`.
 
+Experimental models among them are opted in with `--experimental`; the others stay unavailable.
+
 Fixture `fixtures/jfk.wav`: John F. Kennedy's 1961 inaugural address (public domain),
-the `samples/jfk.wav` clip shipped by github.com/ggml-org/whisper.cpp.
+the `samples/jfk.wav` clip shipped by github.com/ggml-org/whisper.cpp. Fixture
+`fixtures/hindi.wav`, for models without English: synthetic speech made with Maya 2 Native
+(maya-research/maya2-native, Apache-2.0) from "नमस्ते, आज मौसम बहुत अच्छा है। मैं सोच रहा था
+कि शाम को पार्क में टहलने चलें और उसके बाद साथ में चाय पिएँ।", resampled to 16 kHz mono.
 """
 
 import array
@@ -30,14 +35,22 @@ import openai
 import pytest
 
 REPO = Path(__file__).resolve().parents[2]
-FIXTURE = Path(__file__).parent / "fixtures" / "jfk.wav"
-EXPECTED_WORDS = ["ask not", "country"]
+FIXTURES = Path(__file__).parent / "fixtures"
+# Per language: the clip, words its transcript must contain, and its length in seconds.
+CLIPS = {
+    "en": (FIXTURES / "jfk.wav", ["ask not", "country"], 11.0),
+    "hi": (FIXTURES / "hindi.wav", ["नमस्ते", "मौसम"], 8.0),
+}
 STT_MODELS = os.environ.get("VOXBRIDGE_STT_MODELS", "whisper-tiny").split(",")
 TTS_MODELS = [m for m in os.environ.get("VOXBRIDGE_TTS_MODELS", "").split(",") if m]
 SPEECH_SAMPLE_RATE = 24_000
 # A text-to-speech model the validation tests name; none of them gets far enough to start it.
 TTS_MODEL = "maya2-native"
 STARTUP_TIMEOUT_S = 30
+
+
+def manifest(model: str) -> dict:
+    return tomllib.loads((REPO / "models" / f"{model}.toml").read_text())
 
 
 def free_port() -> int:
@@ -62,9 +75,16 @@ def server(tmp_path_factory: pytest.TempPathFactory) -> Iterator[str]:
 
     port = free_port()
     log = tmp_path_factory.mktemp("server") / "voxbridge.log"
+    opt_in = [
+        arg
+        for model in STT_MODELS + TTS_MODELS
+        if manifest(model)["class"] == "experimental"
+        for arg in ("--experimental", model)
+    ]
     with log.open("w") as log_file:
         process = subprocess.Popen(
-            [REPO / "target/debug/voxbridge", "serve", "--bind", f"127.0.0.1:{port}"],
+            [REPO / "target/debug/voxbridge", "serve", "--bind", f"127.0.0.1:{port}"]
+            + opt_in,
             cwd=REPO,
             stdout=log_file,
             stderr=subprocess.STDOUT,
@@ -100,46 +120,123 @@ def client(server: str) -> openai.OpenAI:
     return openai.OpenAI(base_url=f"{server}/v1", api_key="unused")
 
 
-def contains_expected_words(text: str) -> bool:
+def clip_language(model: str) -> str:
+    """The language of the clip to send `model`: English if it lists it, else Hindi."""
+    return next(lang for lang in CLIPS if lang in manifest(model)["languages"])
+
+
+def detects_language(model: str) -> bool:
+    return "language_detection" in manifest(model).get("capabilities", {})
+
+
+def language_argument(model: str) -> dict:
+    """`language`, for a model that cannot detect it; nothing for one that can."""
+    return {} if detects_language(model) else {"language": clip_language(model)}
+
+
+def contains_expected_words(model: str, text: str) -> bool:
     lowered = text.lower()
-    return all(word in lowered for word in EXPECTED_WORDS)
+    return all(word in lowered for word in CLIPS[clip_language(model)][1])
 
 
 @pytest.mark.parametrize("model", STT_MODELS)
 def test_transcribe_json(client: openai.OpenAI, model: str) -> None:
-    with FIXTURE.open("rb") as f:
-        result = client.audio.transcriptions.create(model=model, file=f)
-    assert contains_expected_words(result.text), result.text
+    with CLIPS[clip_language(model)][0].open("rb") as f:
+        result = client.audio.transcriptions.create(
+            model=model, file=f, **language_argument(model)
+        )
+    assert contains_expected_words(model, result.text), result.text
 
 
 @pytest.mark.parametrize("model", STT_MODELS)
 def test_transcribe_text(client: openai.OpenAI, model: str) -> None:
-    with FIXTURE.open("rb") as f:
+    with CLIPS[clip_language(model)][0].open("rb") as f:
         result = client.audio.transcriptions.create(
-            model=model, file=f, response_format="text"
+            model=model, file=f, response_format="text", **language_argument(model)
         )
     assert isinstance(result, str)
-    assert contains_expected_words(result), result
+    assert contains_expected_words(model, result), result
 
 
 @pytest.mark.parametrize("model", STT_MODELS)
 def test_transcribe_verbose_json(client: openai.OpenAI, model: str) -> None:
-    with FIXTURE.open("rb") as f:
+    language = clip_language(model)
+    path, _, seconds = CLIPS[language]
+    with path.open("rb") as f:
         result = client.audio.transcriptions.create(
-            model=model, file=f, response_format="verbose_json", language="en"
+            model=model, file=f, response_format="verbose_json", language=language
         )
     assert result.task == "transcribe"
-    assert result.language == "en"
-    assert result.duration == pytest.approx(11.0, abs=0.1)
-    assert contains_expected_words(result.text), result.text
+    assert result.language == language
+    assert result.duration == pytest.approx(seconds, abs=0.1)
+    assert contains_expected_words(model, result.text), result.text
+    if "segment_timestamps" not in manifest(model).get("capabilities", {}):
+        assert not result.segments
+        return
     assert result.segments
     for segment in result.segments:
         assert 0 <= segment.start <= segment.end <= result.duration + 0.5
     assert " ".join(s.text for s in result.segments).split() == result.text.split()
 
 
+@pytest.mark.parametrize(
+    "model", [m for m in STT_MODELS if not detects_language(m)] or [None]
+)
+def test_missing_language_is_400_when_the_model_cannot_detect_it(
+    client: openai.OpenAI, model: str | None
+) -> None:
+    if model is None:
+        pytest.skip("every model under test detects the language")
+    with (
+        CLIPS[clip_language(model)][0].open("rb") as f,
+        pytest.raises(openai.BadRequestError, match="language"),
+    ):
+        client.audio.transcriptions.create(model=model, file=f)
+
+
+@pytest.mark.parametrize(
+    "model",
+    [m for m in STT_MODELS if manifest(m).get("max_audio_seconds")] or [None],
+)
+def test_audio_over_the_models_limit_is_400(
+    client: openai.OpenAI, model: str | None
+) -> None:
+    if model is None:
+        pytest.skip("no model under test has an audio limit")
+    seconds = manifest(model)["max_audio_seconds"] + 1
+    with pytest.raises(openai.BadRequestError, match="at most"):
+        client.audio.transcriptions.create(
+            model=model,
+            file=("long.wav", wav_16k_mono(int(seconds * 16_000))),
+            **language_argument(model),
+        )
+
+
+def test_experimental_models_not_opted_in_are_unavailable_and_400(
+    client: openai.OpenAI, server: str
+) -> None:
+    listed = {m["id"]: m for m in get_json(f"{server}/v1/audio/models")["data"]}
+    left_out = [
+        m
+        for m, entry in listed.items()
+        if entry["class"] == "experimental" and m not in STT_MODELS + TTS_MODELS
+    ]
+    for model in left_out:
+        assert not listed[model]["available"]
+        assert f"--experimental {model}" in listed[model]["unavailable_reason"]
+    for model in [m for m in left_out if "stt" in listed[m]["tasks"]]:
+        with (
+            CLIPS["en"][0].open("rb") as f,
+            pytest.raises(openai.BadRequestError, match="--experimental"),
+        ):
+            client.audio.transcriptions.create(
+                model=model, file=f, language=listed[model]["languages"][0]
+            )
+        assert not listed[model]["loaded"]
+
+
 def test_unknown_model_is_404(client: openai.OpenAI) -> None:
-    with FIXTURE.open("rb") as f, pytest.raises(openai.NotFoundError):
+    with CLIPS["en"][0].open("rb") as f, pytest.raises(openai.NotFoundError):
         client.audio.transcriptions.create(model="no-such-model", file=f)
 
 
@@ -156,14 +253,12 @@ def wav_16k_mono(n_samples: int) -> bytes:
 @pytest.mark.parametrize("n_samples", [0, 1])
 def test_too_short_audio_is_400(client: openai.OpenAI, n_samples: int) -> None:
     # A 500 would make the client retry; too-short audio is the client's mistake.
-    with pytest.raises(openai.BadRequestError):
+    with pytest.raises(openai.BadRequestError, match="shorter"):
         client.audio.transcriptions.create(
-            model=STT_MODELS[0], file=("short.wav", wav_16k_mono(n_samples))
+            model=STT_MODELS[0],
+            file=("short.wav", wav_16k_mono(n_samples)),
+            **language_argument(STT_MODELS[0]),
         )
-
-
-def manifest(model: str) -> dict:
-    return tomllib.loads((REPO / "models" / f"{model}.toml").read_text())
 
 
 def test_voices_lists_each_models_voices(server: str) -> None:
@@ -339,6 +434,8 @@ def test_models_lists_every_manifest(server: str) -> None:
             "limits",
             "voices",
             "backends",
+            "max_audio_seconds",
             "available",
+            "unavailable_reason",
             "loaded",
         }

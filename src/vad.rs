@@ -63,7 +63,7 @@ mod tests {
     #[test]
     #[ignore = "needs the model: see examples/vad_probe.rs for where to get it"]
     fn silence_is_not_speech() {
-        let environment = ort::init().build().unwrap();
+        let environment = crate::onnx_environment().unwrap();
         let mut vad = Silero::new(&environment, "scratch/silero_vad.onnx").unwrap();
         for _ in 0..30 {
             assert!(vad.speech_probability(&[0.0; FRAME]).unwrap() < 0.1);

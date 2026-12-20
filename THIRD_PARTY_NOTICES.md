@@ -22,3 +22,7 @@ VoxBridge downloads model weights from their publishers at run time and does not
 Maya 2 Native by Maya Research, Apache-2.0 (code and weights). To speak, it decodes audio with Kyutai's Mimi codec:
 
 - **Mimi codec weights** — CC-BY-4.0, by Kyutai (https://huggingface.co/kyutai/mimi). The worker loads the file `tokenizer-e351c8d8-checkpoint125.safetensors` from `kyutai/moshiko-pytorch-bf16` at revision `2bfc9ae6e89079a5cc7ed2a68436010d91a3d289`, unmodified. License: https://creativecommons.org/licenses/by/4.0/
+
+### IndicConformer 600M multilingual (`indic-conformer-600m`)
+
+IndicConformer 600M multilingual by AI4Bharat, MIT (code and weights; the Hugging Face card's text and metadata, as the repository has no LICENSE file), gated on Hugging Face. VoxBridge loads the encoder and CTC decoder graphs, the encoder's external weight files, `vocab.json` and `language_masks.json` from `ai4bharat/indic-conformer-600m-multilingual` at revision `2a77d305038dfc502fd9464e7d028b90381976cb`, unmodified. Its audio front end is a Rust reimplementation of the repository's `assets/preprocessor.ts`. No file it loads carries terms of its own; the card points to AI4Bharat's IndicVoices repository for the tokenizers behind `vocab.json`.

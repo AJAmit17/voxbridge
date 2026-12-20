@@ -124,7 +124,7 @@ SYSTEM_MAP = dict(
         G("native", 80, 1400, 1000, 300, "core", "Native adapters (models inside the core, no Python)"),
         B("vad", 110, 1460, 290, 200, "core", "Silero VAD\n(voice activity\ndetection)\non ONNX Runtime"),
         B("whisper", 420, 1460, 310, 200, "core", "Whisper\nlarge-v3-turbo\non whisper.cpp\nMetal on Mac,\nCUDA on Linux"),
-        B("indic", 750, 1460, 310, 200, "core", "IndicConformer 600M\non ONNX Runtime\nCoreML on Mac,\nCUDA on Linux"),
+        B("indic", 750, 1460, 310, 200, "core", "IndicConformer 600M\non ONNX Runtime\nCPU on Mac (CoreML\nmeasured slower),\nCUDA on Linux"),
         B("wadapter", 1160, 1480, 380, 160, "core", "Worker adapter\nOpenAI audio API client:\nloopback HTTP to workers,\nHTTPS to remote servers"),
         B("supervisor", 1640, 1480, 400, 160, "core", "Worker supervisor\nstarts a worker on demand,\nhealth-checks it, enforces\nthe memory budget, unloads\nthe least-recently-used model\nby ending its process"),
         B("hardware", 2240, 1480, 460, 160, "core", "Hardware detector\nApple Silicon + Metal, or\nLinux + NVIDIA GPU, or CPU only;\ntotal memory"),

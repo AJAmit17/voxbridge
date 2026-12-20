@@ -29,6 +29,10 @@ enum Command {
         /// manifest's measured footprint. Idle models are unloaded to stay inside it.
         #[arg(long, default_value_t = 14_000)]
         memory_budget_mb: u64,
+        /// Serve this experimental model (gated, non-commercial or custom-licensed). Repeat
+        /// for each; without it they are listed as unavailable.
+        #[arg(long = "experimental", value_name = "MODEL")]
+        experimental: Vec<String>,
     },
 }
 
@@ -38,10 +42,12 @@ async fn main() -> anyhow::Result<()> {
         bind,
         models,
         memory_budget_mb,
+        experimental,
     } = Cli::parse().command;
     let models = std::fs::canonicalize(&models)
         .with_context(|| format!("models directory {}", models.display()))?;
-    let registry = Registry::load(&models)?;
+    let mut registry = Registry::load(&models)?;
+    registry.opt_in(&experimental)?;
     let worker_dir = models.parent().unwrap_or(&models).to_owned();
     let manager = Arc::new(ModelManager::new(registry, memory_budget_mb, worker_dir));
 

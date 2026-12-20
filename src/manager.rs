@@ -10,6 +10,7 @@ use anyhow::Context;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
 use crate::adapter::WorkerAdapter;
+use crate::indic_conformer::IndicConformer;
 use crate::registry::{Registry, Runtime, Task};
 use crate::stt::SpeechToText;
 use crate::supervisor::{Lease, Resident, StartError, Supervisor};
@@ -105,7 +106,7 @@ impl ModelManager {
             .iter()
             .map(|(m, backend)| {
                 let turns = match backend.runtime {
-                    Runtime::WhisperCpp => CONCURRENT_TRANSCRIPTIONS,
+                    Runtime::WhisperCpp | Runtime::OnnxRuntime => CONCURRENT_TRANSCRIPTIONS,
                     Runtime::Worker => CONCURRENT_SYNTHESES,
                 };
                 (m.id.clone(), Arc::new(Semaphore::new(turns)))
@@ -182,6 +183,17 @@ impl ModelManager {
                                 .with_context(|| format!("loading {}", path.display()))
                         })
                         .await??;
+                        Ok(Loaded::SpeechToText(Arc::new(model)))
+                    })
+                    .await
+            }
+            Runtime::OnnxRuntime => {
+                let files = backend.files.clone();
+                self.residents
+                    .acquire(&id, move || async move {
+                        let dir = weights::fetch_all(&repository, &revision, &files).await?;
+                        let model = tokio::task::spawn_blocking(move || IndicConformer::new(&dir))
+                            .await??;
                         Ok(Loaded::SpeechToText(Arc::new(model)))
                     })
                     .await

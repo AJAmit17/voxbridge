@@ -58,8 +58,10 @@ async fn list_models(State(models): State<Arc<ModelManager>>) -> Json<Value> {
                     "runtime": b.runtime,
                     "quantization": b.quantization,
                 })).collect::<Vec<_>>(),
-                // Whether the model has a backend for the platform this server runs on.
+                "max_audio_seconds": m.max_audio_seconds,
+                // Whether this server serves the model, and if not, why.
                 "available": m.backend_here().is_some(),
+                "unavailable_reason": m.unavailable_here(),
                 "loaded": models.is_loaded(&m.id),
             })
         })
@@ -116,10 +118,10 @@ fn find_model_for<'a>(
             format!("model `{id}` does not do {doing}"),
         ));
     }
-    if manifest.backend_here().is_none() {
+    if let Some(reason) = manifest.unavailable_here() {
         return Err(ApiError::invalid(
             "model",
-            format!("model `{id}` has not been run on this server's platform"),
+            format!("model `{id}` is not available: {reason}"),
         ));
     }
     Ok(manifest)
@@ -307,6 +309,13 @@ async fn transcribe(
             format!("model `{model_id}` does not list language `{language}`"),
         ));
     }
+    if language.is_none() && !manifest.capabilities.contains_key("language_detection") {
+        return Err(ApiError::invalid(
+            "language",
+            format!("model `{model_id}` does not detect the language; send `language`"),
+        ));
+    }
+    let max_seconds = manifest.max_audio_seconds;
 
     // Dropped with this future, which happens when the client disconnects: the blocking
     // work below then sees the flag and stops.
@@ -321,6 +330,14 @@ async fn transcribe(
         let samples = audio::decode(&file, &flag)?;
         drop(file);
         let duration = samples.len() as f64 / f64::from(crate::INPUT_SAMPLE_RATE);
+        if let Some(max) = max_seconds
+            && duration > max
+        {
+            return Err(ApiError::invalid(
+                "file",
+                format!("audio is {duration:.1} seconds; this model takes at most {max} seconds"),
+            ));
+        }
         let transcript = stt
             .transcribe(&samples, language.as_deref(), &flag)
             .map_err(ApiError::internal)?;

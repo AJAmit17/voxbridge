@@ -1,0 +1,199 @@
+id = "indic-conformer-600m"
+repository = "ai4bharat/indic-conformer-600m-multilingual"
+revision = "2a77d305038dfc502fd9464e7d028b90381976cb"
+# Gated on Hugging Face, so experimental although MIT: serve it with `--experimental indic-conformer-600m`.
+class = "experimental"
+tasks = ["stt"]
+# The keys of assets/vocab.json at this revision, which match the card's list of 22 languages.
+# `brx`, `doi`, `kok`, `mai`, `mni`, `sat` have no ISO 639-1 code; these are ISO 639-2/3.
+languages = ["as", "bn", "brx", "doi", "gu", "hi", "kn", "kok", "ks", "mai", "ml", "mni", "mr", "ne", "or", "pa", "sa", "sat", "sd", "ta", "te", "ur"]
+# Measured 2026-12-20 with the repository's reference script and with VoxBridge alike, on Hindi FLEURS
+# utterances joined end to end: transcribed whole up to 60 s, then collapsed (65 s gave 33 of about 120
+# words, 100 s gave none). The cap keeps a margin below that.
+max_audio_seconds = 30
+limits = [
+    "Needs `language` on every request: the model does not detect the language, and a request without one is refused.",
+    "Audio up to 30 seconds; longer uploads are refused. Past about a minute its transcripts collapse, so split longer audio first.",
+    "Only CTC decoding is served; the repository's RNN-T decoder is not.",
+    "Writes only each language's own script: the vocabularies hold no Latin letters and no digits, so English words and numbers come out spelled in that script. Punctuation exists only for `ur` and `ks`. `sd` (Sindhi) is written in Devanagari.",
+    "No timestamps: verbose_json has no segments.",
+    "One transcription at a time per loaded model; a second request waits for it.",
+]
+
+# code and weights: the Hugging Face card's text ("IndicConformer is released under the MIT license") and its
+# `license: mit` metadata, at this revision. The repository has no LICENSE file. The reference scripts
+# (model_onnx.py) are part of the same repository; VoxBridge reimplements them and runs none of them.
+# gated: "auto" on Hugging Face; the gate asks to share the account's username and email, with no other terms.
+[license]
+code = "MIT"
+weights = "MIT"
+gated = true
+
+# No language detection (a request must name the language) and no timestamps.
+[capabilities]
+
+[[backends]]
+platform = "macos-arm64"
+runtime = "onnxruntime"
+quantization = "f32"
+# The encoder graph, the 367 external weight files it names, the CTC decoder graph, and the per-language
+# vocabularies and output columns. The RNN-T graphs and the TorchScript front end are not needed.
+files = [
+    "assets/encoder.onnx", "assets/ctc_decoder.onnx", "assets/vocab.json",
+    "assets/language_masks.json", "assets/Constant_1970_attr__value",
+    "assets/layers.0.conv.pointwise_conv1.bias", "assets/layers.0.conv.pointwise_conv1.weight",
+    "assets/layers.0.conv.pointwise_conv2.weight", "assets/layers.0.feed_forward1.linear1.bias",
+    "assets/layers.0.feed_forward2.linear1.bias", "assets/layers.1.conv.pointwise_conv1.bias",
+    "assets/layers.1.conv.pointwise_conv1.weight", "assets/layers.1.conv.pointwise_conv2.weight",
+    "assets/layers.1.feed_forward1.linear1.bias", "assets/layers.1.feed_forward2.linear1.bias",
+    "assets/layers.10.conv.pointwise_conv1.bias", "assets/layers.10.conv.pointwise_conv1.weight",
+    "assets/layers.10.conv.pointwise_conv2.weight", "assets/layers.10.feed_forward1.linear1.bias",
+    "assets/layers.10.feed_forward2.linear1.bias", "assets/layers.11.conv.pointwise_conv1.bias",
+    "assets/layers.11.conv.pointwise_conv1.weight", "assets/layers.11.conv.pointwise_conv2.weight",
+    "assets/layers.11.feed_forward1.linear1.bias", "assets/layers.11.feed_forward2.linear1.bias",
+    "assets/layers.12.conv.pointwise_conv1.bias", "assets/layers.12.conv.pointwise_conv1.weight",
+    "assets/layers.12.conv.pointwise_conv2.weight", "assets/layers.12.feed_forward1.linear1.bias",
+    "assets/layers.12.feed_forward2.linear1.bias", "assets/layers.13.conv.pointwise_conv1.bias",
+    "assets/layers.13.conv.pointwise_conv1.weight", "assets/layers.13.conv.pointwise_conv2.weight",
+    "assets/layers.13.feed_forward1.linear1.bias", "assets/layers.13.feed_forward2.linear1.bias",
+    "assets/layers.14.conv.pointwise_conv1.bias", "assets/layers.14.conv.pointwise_conv1.weight",
+    "assets/layers.14.conv.pointwise_conv2.weight", "assets/layers.14.feed_forward1.linear1.bias",
+    "assets/layers.14.feed_forward2.linear1.bias", "assets/layers.15.conv.pointwise_conv1.bias",
+    "assets/layers.15.conv.pointwise_conv1.weight", "assets/layers.15.conv.pointwise_conv2.weight",
+    "assets/layers.15.feed_forward1.linear1.bias", "assets/layers.15.feed_forward2.linear1.bias",
+    "assets/layers.16.conv.pointwise_conv1.bias", "assets/layers.16.conv.pointwise_conv1.weight",
+    "assets/layers.16.conv.pointwise_conv2.weight", "assets/layers.16.feed_forward1.linear1.bias",
+    "assets/layers.16.feed_forward2.linear1.bias", "assets/layers.17.conv.pointwise_conv1.bias",
+    "assets/layers.17.conv.pointwise_conv1.weight", "assets/layers.17.conv.pointwise_conv2.weight",
+    "assets/layers.17.feed_forward1.linear1.bias", "assets/layers.17.feed_forward2.linear1.bias",
+    "assets/layers.18.conv.pointwise_conv1.bias", "assets/layers.18.conv.pointwise_conv1.weight",
+    "assets/layers.18.conv.pointwise_conv2.weight", "assets/layers.18.feed_forward1.linear1.bias",
+    "assets/layers.18.feed_forward2.linear1.bias", "assets/layers.19.conv.pointwise_conv1.bias",
+    "assets/layers.19.conv.pointwise_conv1.weight", "assets/layers.19.conv.pointwise_conv2.weight",
+    "assets/layers.19.feed_forward1.linear1.bias", "assets/layers.19.feed_forward2.linear1.bias",
+    "assets/layers.2.conv.pointwise_conv1.bias", "assets/layers.2.conv.pointwise_conv1.weight",
+    "assets/layers.2.conv.pointwise_conv2.weight", "assets/layers.2.feed_forward1.linear1.bias",
+    "assets/layers.2.feed_forward2.linear1.bias", "assets/layers.20.conv.pointwise_conv1.bias",
+    "assets/layers.20.conv.pointwise_conv1.weight", "assets/layers.20.conv.pointwise_conv2.weight",
+    "assets/layers.20.feed_forward1.linear1.bias", "assets/layers.20.feed_forward2.linear1.bias",
+    "assets/layers.21.conv.pointwise_conv1.bias", "assets/layers.21.conv.pointwise_conv1.weight",
+    "assets/layers.21.conv.pointwise_conv2.weight", "assets/layers.21.feed_forward1.linear1.bias",
+    "assets/layers.21.feed_forward2.linear1.bias", "assets/layers.22.conv.pointwise_conv1.bias",
+    "assets/layers.22.conv.pointwise_conv1.weight", "assets/layers.22.conv.pointwise_conv2.weight",
+    "assets/layers.22.feed_forward1.linear1.bias", "assets/layers.22.feed_forward2.linear1.bias",
+    "assets/layers.23.conv.pointwise_conv1.bias", "assets/layers.23.conv.pointwise_conv1.weight",
+    "assets/layers.23.conv.pointwise_conv2.weight", "assets/layers.23.feed_forward1.linear1.bias",
+    "assets/layers.23.feed_forward2.linear1.bias", "assets/layers.3.conv.pointwise_conv1.bias",
+    "assets/layers.3.conv.pointwise_conv1.weight", "assets/layers.3.conv.pointwise_conv2.weight",
+    "assets/layers.3.feed_forward1.linear1.bias", "assets/layers.3.feed_forward2.linear1.bias",
+    "assets/layers.4.conv.pointwise_conv1.bias", "assets/layers.4.conv.pointwise_conv1.weight",
+    "assets/layers.4.conv.pointwise_conv2.weight", "assets/layers.4.feed_forward1.linear1.bias",
+    "assets/layers.4.feed_forward2.linear1.bias", "assets/layers.5.conv.pointwise_conv1.bias",
+    "assets/layers.5.conv.pointwise_conv1.weight", "assets/layers.5.conv.pointwise_conv2.weight",
+    "assets/layers.5.feed_forward1.linear1.bias", "assets/layers.5.feed_forward2.linear1.bias",
+    "assets/layers.6.conv.pointwise_conv1.bias", "assets/layers.6.conv.pointwise_conv1.weight",
+    "assets/layers.6.conv.pointwise_conv2.weight", "assets/layers.6.feed_forward1.linear1.bias",
+    "assets/layers.6.feed_forward2.linear1.bias", "assets/layers.7.conv.pointwise_conv1.bias",
+    "assets/layers.7.conv.pointwise_conv1.weight", "assets/layers.7.conv.pointwise_conv2.weight",
+    "assets/layers.7.feed_forward1.linear1.bias", "assets/layers.7.feed_forward2.linear1.bias",
+    "assets/layers.8.conv.pointwise_conv1.bias", "assets/layers.8.conv.pointwise_conv1.weight",
+    "assets/layers.8.conv.pointwise_conv2.weight", "assets/layers.8.feed_forward1.linear1.bias",
+    "assets/layers.8.feed_forward2.linear1.bias", "assets/layers.9.conv.pointwise_conv1.bias",
+    "assets/layers.9.conv.pointwise_conv1.weight", "assets/layers.9.conv.pointwise_conv2.weight",
+    "assets/layers.9.feed_forward1.linear1.bias", "assets/layers.9.feed_forward2.linear1.bias",
+    "assets/onnx__Conv_7995", "assets/onnx__Conv_7998", "assets/onnx__Conv_8001",
+    "assets/onnx__Conv_8004", "assets/onnx__Conv_8007", "assets/onnx__Conv_8010",
+    "assets/onnx__Conv_8013", "assets/onnx__Conv_8016", "assets/onnx__Conv_8019",
+    "assets/onnx__Conv_8022", "assets/onnx__Conv_8025", "assets/onnx__Conv_8028",
+    "assets/onnx__Conv_8031", "assets/onnx__Conv_8034", "assets/onnx__Conv_8037",
+    "assets/onnx__Conv_8040", "assets/onnx__Conv_8043", "assets/onnx__Conv_8046",
+    "assets/onnx__Conv_8049", "assets/onnx__Conv_8052", "assets/onnx__Conv_8055",
+    "assets/onnx__Conv_8058", "assets/onnx__Conv_8061", "assets/onnx__Conv_8064",
+    "assets/onnx__MatMul_8067", "assets/onnx__MatMul_8083", "assets/onnx__MatMul_8084",
+    "assets/onnx__MatMul_8085", "assets/onnx__MatMul_8095", "assets/onnx__MatMul_8096",
+    "assets/onnx__MatMul_8097", "assets/onnx__MatMul_8185", "assets/onnx__MatMul_8191",
+    "assets/onnx__MatMul_8192", "assets/onnx__MatMul_8193", "assets/onnx__MatMul_8194",
+    "assets/onnx__MatMul_8195", "assets/onnx__MatMul_8205", "assets/onnx__MatMul_8206",
+    "assets/onnx__MatMul_8207", "assets/onnx__MatMul_8223", "assets/onnx__MatMul_8229",
+    "assets/onnx__MatMul_8230", "assets/onnx__MatMul_8231", "assets/onnx__MatMul_8232",
+    "assets/onnx__MatMul_8233", "assets/onnx__MatMul_8243", "assets/onnx__MatMul_8244",
+    "assets/onnx__MatMul_8245", "assets/onnx__MatMul_8261", "assets/onnx__MatMul_8267",
+    "assets/onnx__MatMul_8268", "assets/onnx__MatMul_8269", "assets/onnx__MatMul_8270",
+    "assets/onnx__MatMul_8271", "assets/onnx__MatMul_8281", "assets/onnx__MatMul_8282",
+    "assets/onnx__MatMul_8283", "assets/onnx__MatMul_8299", "assets/onnx__MatMul_8305",
+    "assets/onnx__MatMul_8306", "assets/onnx__MatMul_8307", "assets/onnx__MatMul_8308",
+    "assets/onnx__MatMul_8309", "assets/onnx__MatMul_8319", "assets/onnx__MatMul_8320",
+    "assets/onnx__MatMul_8321", "assets/onnx__MatMul_8337", "assets/onnx__MatMul_8343",
+    "assets/onnx__MatMul_8344", "assets/onnx__MatMul_8345", "assets/onnx__MatMul_8346",
+    "assets/onnx__MatMul_8347", "assets/onnx__MatMul_8357", "assets/onnx__MatMul_8358",
+    "assets/onnx__MatMul_8359", "assets/onnx__MatMul_8375", "assets/onnx__MatMul_8381",
+    "assets/onnx__MatMul_8382", "assets/onnx__MatMul_8383", "assets/onnx__MatMul_8384",
+    "assets/onnx__MatMul_8385", "assets/onnx__MatMul_8395", "assets/onnx__MatMul_8396",
+    "assets/onnx__MatMul_8397", "assets/onnx__MatMul_8413", "assets/onnx__MatMul_8419",
+    "assets/onnx__MatMul_8420", "assets/onnx__MatMul_8421", "assets/onnx__MatMul_8422",
+    "assets/onnx__MatMul_8423", "assets/onnx__MatMul_8433", "assets/onnx__MatMul_8434",
+    "assets/onnx__MatMul_8435", "assets/onnx__MatMul_8451", "assets/onnx__MatMul_8457",
+    "assets/onnx__MatMul_8458", "assets/onnx__MatMul_8459", "assets/onnx__MatMul_8460",
+    "assets/onnx__MatMul_8461", "assets/onnx__MatMul_8471", "assets/onnx__MatMul_8472",
+    "assets/onnx__MatMul_8473", "assets/onnx__MatMul_8489", "assets/onnx__MatMul_8495",
+    "assets/onnx__MatMul_8496", "assets/onnx__MatMul_8497", "assets/onnx__MatMul_8498",
+    "assets/onnx__MatMul_8499", "assets/onnx__MatMul_8509", "assets/onnx__MatMul_8510",
+    "assets/onnx__MatMul_8511", "assets/onnx__MatMul_8527", "assets/onnx__MatMul_8533",
+    "assets/onnx__MatMul_8534", "assets/onnx__MatMul_8535", "assets/onnx__MatMul_8536",
+    "assets/onnx__MatMul_8537", "assets/onnx__MatMul_8547", "assets/onnx__MatMul_8548",
+    "assets/onnx__MatMul_8549", "assets/onnx__MatMul_8565", "assets/onnx__MatMul_8571",
+    "assets/onnx__MatMul_8572", "assets/onnx__MatMul_8573", "assets/onnx__MatMul_8574",
+    "assets/onnx__MatMul_8575", "assets/onnx__MatMul_8585", "assets/onnx__MatMul_8586",
+    "assets/onnx__MatMul_8587", "assets/onnx__MatMul_8603", "assets/onnx__MatMul_8609",
+    "assets/onnx__MatMul_8610", "assets/onnx__MatMul_8611", "assets/onnx__MatMul_8612",
+    "assets/onnx__MatMul_8613", "assets/onnx__MatMul_8623", "assets/onnx__MatMul_8624",
+    "assets/onnx__MatMul_8625", "assets/onnx__MatMul_8641", "assets/onnx__MatMul_8647",
+    "assets/onnx__MatMul_8648", "assets/onnx__MatMul_8649", "assets/onnx__MatMul_8650",
+    "assets/onnx__MatMul_8651", "assets/onnx__MatMul_8661", "assets/onnx__MatMul_8662",
+    "assets/onnx__MatMul_8663", "assets/onnx__MatMul_8679", "assets/onnx__MatMul_8685",
+    "assets/onnx__MatMul_8686", "assets/onnx__MatMul_8687", "assets/onnx__MatMul_8688",
+    "assets/onnx__MatMul_8689", "assets/onnx__MatMul_8699", "assets/onnx__MatMul_8700",
+    "assets/onnx__MatMul_8701", "assets/onnx__MatMul_8717", "assets/onnx__MatMul_8723",
+    "assets/onnx__MatMul_8724", "assets/onnx__MatMul_8725", "assets/onnx__MatMul_8726",
+    "assets/onnx__MatMul_8727", "assets/onnx__MatMul_8737", "assets/onnx__MatMul_8738",
+    "assets/onnx__MatMul_8739", "assets/onnx__MatMul_8755", "assets/onnx__MatMul_8761",
+    "assets/onnx__MatMul_8762", "assets/onnx__MatMul_8763", "assets/onnx__MatMul_8764",
+    "assets/onnx__MatMul_8765", "assets/onnx__MatMul_8775", "assets/onnx__MatMul_8776",
+    "assets/onnx__MatMul_8777", "assets/onnx__MatMul_8793", "assets/onnx__MatMul_8799",
+    "assets/onnx__MatMul_8800", "assets/onnx__MatMul_8801", "assets/onnx__MatMul_8802",
+    "assets/onnx__MatMul_8803", "assets/onnx__MatMul_8813", "assets/onnx__MatMul_8814",
+    "assets/onnx__MatMul_8815", "assets/onnx__MatMul_8831", "assets/onnx__MatMul_8837",
+    "assets/onnx__MatMul_8838", "assets/onnx__MatMul_8839", "assets/onnx__MatMul_8840",
+    "assets/onnx__MatMul_8841", "assets/onnx__MatMul_8851", "assets/onnx__MatMul_8852",
+    "assets/onnx__MatMul_8853", "assets/onnx__MatMul_8869", "assets/onnx__MatMul_8875",
+    "assets/onnx__MatMul_8876", "assets/onnx__MatMul_8877", "assets/onnx__MatMul_8878",
+    "assets/onnx__MatMul_8879", "assets/onnx__MatMul_8889", "assets/onnx__MatMul_8890",
+    "assets/onnx__MatMul_8891", "assets/onnx__MatMul_8907", "assets/onnx__MatMul_8913",
+    "assets/onnx__MatMul_8914", "assets/onnx__MatMul_8915", "assets/onnx__MatMul_8916",
+    "assets/onnx__MatMul_8917", "assets/onnx__MatMul_8927", "assets/onnx__MatMul_8928",
+    "assets/onnx__MatMul_8929", "assets/onnx__MatMul_8945", "assets/onnx__MatMul_8951",
+    "assets/onnx__MatMul_8952", "assets/onnx__MatMul_8953", "assets/onnx__MatMul_8954",
+    "assets/onnx__MatMul_8955", "assets/onnx__MatMul_8965", "assets/onnx__MatMul_8966",
+    "assets/onnx__MatMul_8967", "assets/onnx__MatMul_8983", "assets/onnx__MatMul_8989",
+    "assets/onnx__MatMul_8990", "assets/onnx__MatMul_8991", "assets/onnx__MatMul_8992",
+    "assets/onnx__MatMul_8993", "assets/onnx__MatMul_9003", "assets/onnx__MatMul_9004",
+    "assets/onnx__MatMul_9005", "assets/onnx__MatMul_9021", "assets/onnx__MatMul_9027",
+    "assets/onnx__MatMul_9028", "assets/onnx__MatMul_9029", "assets/onnx__MatMul_9030",
+    "assets/onnx__MatMul_9031", "assets/onnx__MatMul_9041", "assets/onnx__MatMul_9042",
+    "assets/onnx__MatMul_9043", "assets/onnx__MatMul_9059", "assets/onnx__MatMul_9065",
+    "assets/onnx__MatMul_9066", "assets/pre_encode.conv.0.weight",
+    "assets/pre_encode.conv.2.weight", "assets/pre_encode.conv.3.weight",
+    "assets/pre_encode.conv.5.weight", "assets/pre_encode.conv.6.weight",
+]
+
+# Measured 2026-12-20 on an Apple M5 with 24 GB, on the CPU (ONNX Runtime 1.31 as `ort` links it):
+# - footprint: peak of `indic_conformer_probe` loading the model and transcribing 30 s of Hindi twice
+#   (`/usr/bin/time -l`, 2,473,545,520 bytes), load average 3.9.
+# - real-time factor: 2.39 s for 145.8 s of audio over 12 clips of 6 to 26 s in Hindi, Kannada and Tamil,
+#   after one warm-up run per process, load average 3.1.
+# ONNX Runtime's CoreML provider takes 2288 of the encoder's 3270 nodes, in 267 pieces: 6.66 s for the same
+# 12 clips (load average about 5) and up to 8.3 GB of footprint. The adapter therefore stays on the CPU.
+# Single readings.
+[backends.measured]
+footprint_mb = 2359
+real_time_factor = 0.016
