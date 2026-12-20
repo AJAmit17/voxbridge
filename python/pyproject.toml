@@ -8,6 +8,9 @@ dependencies = []
 mlx = [
     "mlx-audio==0.6.12",
 ]
+bench = [
+    "jiwer>=4.0.0",
+]
 # Indic Parler-TTS on PyTorch (python/workers/indic_parler.py). parler-tts pins transformers
 # 4.46.1, which mlx-audio's newer transformers cannot share an environment with.
 # - torch 2.16 removed torch.jit.script, which Descript's codec (dac.nn.layers) calls on import.
@@ -34,9 +37,13 @@ parler-tts = { git = "https://github.com/huggingface/parler-tts", rev = "d108732
 
 [dependency-groups]
 dev = [
+    "jiwer>=4.0.0",
     "openai>=3.74.1",
     "pytest>=9.2.0",
     "ruff>=0.17.8",
     # The openai client's realtime support runs on it.
     "websockets>=17.4",
 ]
+
+[tool.pytest.ini_options]
+pythonpath = ["."]
