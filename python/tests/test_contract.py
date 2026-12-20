@@ -763,8 +763,10 @@ def test_models_state_pins_measurements_and_what_a_request_needs(server: str) ->
             assert model["max_audio_seconds"] is None
 
 
-def test_models_state_the_server_limits(client: openai.OpenAI, server: str) -> None:
-    limits = get_json(f"{server}/v1/audio/models")["server_limits"]
+def test_models_state_the_server_limits(
+    standin_client: openai.OpenAI, standin_server: str
+) -> None:
+    limits = get_json(f"{standin_server}/v1/audio/models")["server_limits"]
     assert limits == {
         "max_upload_bytes": 25 * 1024 * 1024,
         "min_audio_seconds": 0.1,
@@ -773,12 +775,12 @@ def test_models_state_the_server_limits(client: openai.OpenAI, server: str) -> N
         "max_speech_body_bytes": 64 * 1024,
         "max_instructions_chars": 1000,
     }
-    # Each is the one the server holds requests to.
+    # The stated limit is the one held to, on a model this platform serves (the upload limit is
+    # held in test_a_refused_upload_is_answered_readably).
     with pytest.raises(openai.BadRequestError, match="4096"):
-        client.audio.speech.create(
-            model=TTS_MODEL,
-            voice=manifest(TTS_MODEL)["voices"][0],
-            input="x" * (limits["max_speech_input_chars"] + 1),
+        too_long = "x" * (limits["max_speech_input_chars"] + 1)
+        standin_client.audio.speech.create(
+            **(speech_request(STANDIN) | {"input": too_long})
         )
 
 
