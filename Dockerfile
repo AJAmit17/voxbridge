@@ -5,7 +5,11 @@
 #   server: `voxbridge serve` and the model manifests, nothing else.
 #
 #   docker build -t voxbridge .
-#   docker run --rm -p 8000:8000 -v voxbridge-models:/data voxbridge
+#   docker run --rm -p 127.0.0.1:8000:8000 -v voxbridge-data:/data voxbridge
+#
+# The server has no authentication: publish it on loopback, as above; publishing it more widely
+# is the operator's deliberate choice. It binds 0.0.0.0 inside the container so the port can be
+# published at all.
 
 FROM rust:1.100.1-trixie@sha256:d8efef4176c256ac3b3a94cb964ce570e37906df5a818b4e8a0993a886b5932f AS dev
 # cmake and a C++ compiler build whisper.cpp; clang's library is what bindgen parses its header

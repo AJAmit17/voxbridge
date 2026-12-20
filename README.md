@@ -28,11 +28,11 @@ VOXBRIDGE_STT_MODELS=whisper-tiny,whisper-large-v3-turbo tools/linux-check.sh
 
 x86-64 and NVIDIA GPUs have not been checked yet.
 
-The server image runs `voxbridge serve` with the repository's manifests, listening on port 8000. Weights download into the `/data` volume at first use:
+The server image runs `voxbridge serve` with the repository's manifests, listening on port 8000. The server has no authentication, so these commands publish it on this machine's loopback only; publishing it more widely is the operator's deliberate choice. Weights download into the `/data` volume at first use:
 
 ```sh
 docker build -t voxbridge .
-docker run --rm -p 8000:8000 -v voxbridge-data:/data voxbridge
+docker run --rm -p 127.0.0.1:8000:8000 -v voxbridge-data:/data voxbridge
 curl -F model=whisper-tiny -F file=@python/tests/fixtures/jfk.wav \
   http://localhost:8000/v1/audio/transcriptions
 ```
@@ -40,7 +40,7 @@ curl -F model=whisper-tiny -F file=@python/tests/fixtures/jfk.wav \
 On Linux the server serves `whisper-tiny`, `whisper-large-v3-turbo` and, opted in, `indic-conformer-600m`. That last model is gated: accept its terms on Hugging Face, then pass your token with `-e HF_TOKEN`. Docker copies the token from your environment, so it never appears on the command line:
 
 ```sh
-docker run --rm -p 8000:8000 -v voxbridge-data:/data -e HF_TOKEN voxbridge \
+docker run --rm -p 127.0.0.1:8000:8000 -v voxbridge-data:/data -e HF_TOKEN voxbridge \
   serve --bind 0.0.0.0:8000 --models /opt/voxbridge/models --experimental indic-conformer-600m
 ```
 
