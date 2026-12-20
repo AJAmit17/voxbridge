@@ -106,6 +106,37 @@ export async function startRecording(): Promise<Recording> {
   };
 }
 
+/** How long the audio clock may stand still, with audio queued, before the output counts as stalled. */
+export const STALL_MS = 1000;
+
+/**
+ * Whether an audio clock is moving. A context can say it is running while its output device
+ * renders nothing (another app holds it, or it has gone away): its clock then stands still, and
+ * audio queued on it is never heard and never ends.
+ */
+export class ClockWatch {
+  private clock = -1;
+  private movedAt = 0;
+
+  /** Notes the clock reading `time` (seconds) at wall time `now` (ms). */
+  observe(time: number, now: number): void {
+    if (time !== this.clock) {
+      this.clock = time;
+      this.movedAt = now;
+    }
+  }
+
+  /** Starts the wait over, as when audio is queued after none was. */
+  restart(now: number): void {
+    this.movedAt = now;
+  }
+
+  /** The clock has not moved for longer than [`STALL_MS`] before `now`. */
+  stalled(now: number): boolean {
+    return now - this.movedAt > STALL_MS;
+  }
+}
+
 /**
  * Plays streamed audio back to back: each piece is scheduled right after the last one queued,
  * across results, so two syntheses never talk over each other.
@@ -114,6 +145,9 @@ export class Playback {
   private playhead = 0;
   private sources = new Map<string, Set<AudioBufferSourceNode>>();
   private ends = new Map<string, number>();
+  /** When each result's first audio was due, in the context's time. */
+  private firsts = new Map<string, number>();
+  private watch = new ClockWatch();
 
   /**
    * Queues `samples` for result `id`. Returns the delay in ms until it is heard, so callers can
@@ -122,6 +156,9 @@ export class Playback {
   play(id: string, samples: Float32Array, rate: number): number {
     const ctx = audioContext();
     if (ctx.state === "suspended") void ctx.resume();
+    const now = performance.now();
+    this.watch.observe(ctx.currentTime, now);
+    if (!this.queued()) this.watch.restart(now);
     const buffer = new AudioBuffer({ length: samples.length, numberOfChannels: 1, sampleRate: rate });
     buffer.copyToChannel(samples as Float32Array<ArrayBuffer>, 0);
     const node = ctx.createBufferSource();
@@ -132,6 +169,7 @@ export class Playback {
     node.start(at);
     this.playhead = at + buffer.duration;
     this.ends.set(id, this.playhead);
+    if (!this.firsts.has(id)) this.firsts.set(id, at);
     const set = this.sources.get(id) ?? new Set();
     set.add(node);
     this.sources.set(id, set);
@@ -151,8 +189,32 @@ export class Playback {
     return end === undefined ? 0 : Math.max(0, end - audioContext().currentTime);
   }
 
+  /** `id` has audio queued and the output is playing it. */
   isPlaying(id: string): boolean {
-    return (this.sources.get(id)?.size ?? 0) > 0;
+    return this.queued(id) && !this.stalled();
+  }
+
+  /** `id` has audio queued that the output is not playing: its clock has stopped. */
+  isStalled(id: string): boolean {
+    return this.queued(id) && this.stalled();
+  }
+
+  /** Whether the output has reached `id`'s first audio, so that it was heard. */
+  reached(id: string): boolean {
+    const first = this.firsts.get(id);
+    return first === undefined || audioContext().currentTime >= first;
+  }
+
+  /** Audio is queued, for `id` or for anything, and not yet ended. */
+  private queued(id?: string): boolean {
+    if (id !== undefined) return (this.sources.get(id)?.size ?? 0) > 0;
+    return [...this.sources.values()].some((s) => s.size > 0);
+  }
+
+  private stalled(): boolean {
+    const now = performance.now();
+    this.watch.observe(audioContext().currentTime, now);
+    return this.watch.stalled(now);
   }
 
   stop(id: string): void {

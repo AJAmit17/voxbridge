@@ -95,6 +95,8 @@ export async function speakRun(
 export function SpeechCard({ run, children }: { run: SpeechRun; children?: React.ReactNode }) {
   const { phase, result } = run;
   const playing = useNow(true, 200) && playback?.isPlaying(run.key);
+  // Queued but not moving: the browser's audio output has stopped, and nothing is heard.
+  const stalled = playback?.isStalled(run.key) ?? false;
   const finished = phase.kind === "done" || (phase.kind === "failed" && run.samples !== null);
   const audioS = run.samples ? run.samples.length / run.sampleRate : 0;
 
@@ -107,7 +109,8 @@ export function SpeechCard({ run, children }: { run: SpeechRun; children?: React
   // Times from sending, less any time the server spent loading the model for this request.
   const firstAudioMs = afterLoading(result?.firstAudioMs, result?.loadMs);
   const totalMs = afterLoading(result?.totalMs, result?.loadMs);
-  const heardMs = afterLoading(run.heardMs, run.loadMs);
+  // Not heard until the output's clock has reached it, whatever was scheduled.
+  const heardMs = playback?.reached(run.key) === false ? null : afterLoading(run.heardMs, run.loadMs);
   const rtf = totalMs !== null && audioS > 0 ? totalMs / 1000 / audioS : null;
   return (
     <article
@@ -115,6 +118,7 @@ export function SpeechCard({ run, children }: { run: SpeechRun; children?: React
       data-state={phase.kind}
       data-testid={`speech-${run.model}-${run.voice}`}
       data-playing={playing ? "true" : "false"}
+      data-output={stalled ? "stalled" : undefined}
       data-first-audio-ms={firstAudioMs ?? undefined}
       data-total-ms={totalMs ?? undefined}
       data-heard-ms={heardMs ?? undefined}
@@ -135,6 +139,12 @@ export function SpeechCard({ run, children }: { run: SpeechRun; children?: React
       {phase.kind === "failed" && (
         <p className="notice error" role="alert">
           {phase.message}
+        </p>
+      )}
+      {stalled && (
+        <p className="notice" data-testid="output-stalled">
+          Nothing is playing: the browser&rsquo;s audio output has stopped, so its clock stands still. Another app may be holding the
+          output device, or it was disconnected. The speech is kept: play it again or download the WAV.
         </p>
       )}
       {(result || run.heardMs !== undefined) && (

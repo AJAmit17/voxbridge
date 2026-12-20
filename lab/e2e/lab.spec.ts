@@ -130,6 +130,26 @@ test("text to speech streams, plays, and reports time to first audio", async ({ 
   await expect(card).toHaveAttribute("data-playing", "true");
 });
 
+test("speech whose audio output has stopped is not shown as playing or heard", async ({ page }) => {
+  // An output device that renders nothing, as when another app holds it: the context says it is
+  // running, but its clock stands still and queued audio never starts or ends.
+  await page.addInitScript(() => {
+    Object.defineProperty(BaseAudioContext.prototype, "currentTime", { get: () => 0.005 });
+    AudioBufferSourceNode.prototype.start = () => {};
+  });
+  await page.goto("/");
+  await page.getByRole("tab", { name: "Text to speech" }).click();
+  await page.getByRole("button", { name: /Synthesize/ }).click();
+  const card = page.getByTestId("speech-maya2-native-Ahana");
+  await expect(card.getByText("Done")).toBeVisible();
+  await expect(card).toHaveAttribute("data-output", "stalled");
+  await expect(card).toHaveAttribute("data-playing", "false");
+  await expect(card.getByTestId("output-stalled")).toContainText("audio output has stopped");
+  await expect(card.getByText("Heard after")).toHaveCount(0);
+  await expect(card).not.toHaveAttribute("data-heard-ms");
+  await expect(card.getByRole("button", { name: "Play" })).toBeVisible();
+});
+
 test("speech cut off by the server is shown as cut off, keeping what arrived", async ({ page }) => {
   await page.goto("/");
   await page.getByRole("tab", { name: "Text to speech" }).click();
