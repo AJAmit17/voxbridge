@@ -1,0 +1,30 @@
+{
+  "schema": 1,
+  "created": "2026-12-20T10:30:00Z",
+  "hardware": { "machine": "MacBook Pro", "chip": "Apple M5", "memory_gb": 24, "os": "macOS 27.2" },
+  "voxbridge": { "commit": "c8e17b9a1f0d4c2e9b7a", "features": ["metal"] },
+  "normalization": {
+    "en": "Lower case; punctuation removed; numbers left as written.",
+    "hi": "Unicode NFC; danda and punctuation removed; nukta kept.",
+    "kn": "Unicode NFC; punctuation removed."
+  },
+  "stt": [
+    { "model": "whisper-tiny", "model_revision": "5359861c739e955e79d9a303bcbc70fb988958b1", "dataset": "google/fleurs", "dataset_revision": "d7c758a6dceecd54a98cac43404d3d576e721f07", "split": "test", "language": "hi", "utterances": 200, "excluded": 0, "subset": "all", "wer": 0.912, "cer": 0.604, "real_time_factor": 0.021 },
+    { "model": "whisper-large-v3-turbo", "model_revision": "5359861c739e955e79d9a303bcbc70fb988958b1", "dataset": "google/fleurs", "dataset_revision": "d7c758a6dceecd54a98cac43404d3d576e721f07", "split": "test", "language": "hi", "utterances": 200, "excluded": 0, "subset": "all", "wer": 0.284, "cer": 0.131, "real_time_factor": 0.094 },
+    { "model": "indic-conformer-600m", "model_revision": "2a77d305038dfc502fd9464e7d028b90381976cb", "dataset": "google/fleurs", "dataset_revision": "d7c758a6dceecd54a98cac43404d3d576e721f07", "split": "test", "language": "hi", "utterances": 200, "excluded": 2, "subset": "all", "wer": 0.176, "cer": 0.072, "real_time_factor": 0.016 },
+    { "model": "whisper-large-v3-turbo", "model_revision": "5359861c739e955e79d9a303bcbc70fb988958b1", "dataset": "google/fleurs", "dataset_revision": "d7c758a6dceecd54a98cac43404d3d576e721f07", "split": "test", "language": "kn", "utterances": 48, "excluded": 0, "subset": "all", "wer": 0.611, "cer": 0.244, "real_time_factor": 0.101 },
+    { "model": "indic-conformer-600m", "model_revision": "2a77d305038dfc502fd9464e7d028b90381976cb", "dataset": "google/fleurs", "dataset_revision": "d7c758a6dceecd54a98cac43404d3d576e721f07", "split": "test", "language": "kn", "utterances": 48, "excluded": 0, "subset": "all", "wer": 0.297, "cer": 0.088, "real_time_factor": 0.017 },
+    { "model": "whisper-tiny", "model_revision": "5359861c739e955e79d9a303bcbc70fb988958b1", "dataset": "google/fleurs", "dataset_revision": "d7c758a6dceecd54a98cac43404d3d576e721f07", "split": "test", "language": "en", "utterances": 350, "excluded": 0, "subset": "all", "wer": 0.141, "cer": 0.067, "real_time_factor": 0.019 },
+    { "model": "whisper-large-v3-turbo", "model_revision": "5359861c739e955e79d9a303bcbc70fb988958b1", "dataset": "google/fleurs", "dataset_revision": "d7c758a6dceecd54a98cac43404d3d576e721f07", "split": "test", "language": "en", "utterances": 350, "excluded": 0, "subset": "all", "wer": 0.058, "cer": 0.027, "real_time_factor": 0.088 }
+  ],
+  "tts": [
+    { "model": "maya2-native", "model_revision": "87a83efdd6551e038246b6b37836a6264713eec3", "language": "hi", "voice": "Ahana", "utterances": 200, "text_source": "google/fleurs hi test transcripts", "time_to_first_audio_ms": { "p50": 360, "p95": 512 }, "real_time_factor": 0.9, "round_trip_model": "indic-conformer-600m", "round_trip_wer": 0.142, "round_trip_cer": 0.051 },
+    { "model": "maya2-native", "model_revision": "87a83efdd6551e038246b6b37836a6264713eec3", "language": "kn", "voice": "Kayal", "utterances": 40, "text_source": "google/fleurs kn test transcripts", "time_to_first_audio_ms": { "p50": 371 }, "real_time_factor": 0.93, "round_trip_model": "indic-conformer-600m", "round_trip_wer": 0.233 }
+  ],
+  "memory": [
+    { "model": "whisper-tiny", "idle_mb": 0, "loaded_mb": 151, "peak_mb": 194 },
+    { "model": "whisper-large-v3-turbo", "idle_mb": 0, "loaded_mb": 1733, "peak_mb": 1765 },
+    { "model": "indic-conformer-600m", "idle_mb": 0, "loaded_mb": 2210, "peak_mb": 2359 },
+    { "model": "maya2-native", "idle_mb": 0, "loaded_mb": 5480, "peak_mb": 5950 }
+  ]
+}

@@ -1,0 +1,72 @@
+import { describe, expect, it } from "vitest";
+
+import { anyLanguages, defaultTranscriber, languageName, parseModelList, sharedLanguages } from "./models";
+
+describe("parseModelList", () => {
+  it("reads the listing leniently", () => {
+    const [m] = parseModelList({
+      object: "list",
+      data: [
+        {
+          id: "maya2-native",
+          tasks: ["tts", "vad?"],
+          capabilities: { streaming: "native", cloning: "someday" },
+          backends: [{ platform: "macos-arm64", runtime: "worker", measured: { footprint_mb: 5950 } }],
+          requires: [{ name: "codec", repository: "kyutai/x", revision: "abc", license: "CC-BY-4.0" }],
+        },
+        { tasks: ["stt"] },
+      ],
+    });
+    expect(m.tasks).toEqual(["tts"]);
+    expect(m.capabilities).toEqual({ streaming: "native" });
+    expect(m.backends[0].measured).toEqual({ footprint_mb: 5950, real_time_factor: undefined, time_to_first_audio_ms: undefined });
+    expect(m.requires[0].license).toBe("CC-BY-4.0");
+    expect(m.available).toBe(true);
+    expect(m.max_audio_seconds).toBeNull();
+  });
+
+  it("returns nothing for a malformed listing", () => {
+    expect(parseModelList(null)).toEqual([]);
+    expect(parseModelList({ data: "x" })).toEqual([]);
+  });
+});
+
+describe("languages", () => {
+  const models = parseModelList({
+    data: [
+      { id: "a", languages: ["ta", "hi", "fr"] },
+      { id: "b", languages: ["hi", "kn", "ta"] },
+    ],
+  });
+
+  it("names languages, falling back to the code", () => {
+    expect(languageName("hi")).toBe("Hindi");
+    expect(languageName("zz-not-a-language")).toBe("zz-not-a-language");
+  });
+
+  it("finds shared and combined languages, focus languages first", () => {
+    expect(sharedLanguages(models)).toEqual(["ta", "hi"]);
+    expect(anyLanguages(models)).toEqual(["hi", "kn", "ta", "fr"]);
+  });
+});
+
+describe("defaultTranscriber", () => {
+  const listing = (loaded: string[]) =>
+    parseModelList({
+      data: [
+        { id: "conformer", tasks: ["stt"], languages: ["hi"], capabilities: {}, loaded: loaded.includes("conformer") },
+        { id: "large", tasks: ["stt"], languages: ["en", "hi"], capabilities: { language_detection: "native" }, loaded: loaded.includes("large") },
+        { id: "tiny", tasks: ["stt"], languages: ["en", "hi"], capabilities: { language_detection: "native" }, loaded: loaded.includes("tiny") },
+        { id: "off", tasks: ["stt"], capabilities: { language_detection: "native" }, available: false, loaded: false },
+      ],
+    });
+
+  it("skips a model that would need a language the user has not chosen", () => {
+    expect(defaultTranscriber(listing([]))?.id).toBe("large");
+  });
+
+  it("prefers a loaded model", () => {
+    expect(defaultTranscriber(listing(["tiny", "conformer"]))?.id).toBe("tiny");
+    expect(defaultTranscriber(listing(["conformer"]), "hi")?.id).toBe("conformer");
+  });
+});
