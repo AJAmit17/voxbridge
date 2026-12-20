@@ -34,7 +34,9 @@ runtime = "whisper.cpp"
 file = "ggml-large-v3-turbo.bin"
 quantization = "f16"
 
-# Measured 2026-12-20 on an Apple M5 with 24 GB, Metal build: peak footprint of the server process after loading it and transcribing one 5-second clip (1738 MB after).
-# A single reading, used for the memory budget.
+# Measured 2026-12-20 on an Apple M5 with 24 GB, Metal debug build, the same way for every whisper.cpp model:
+# growth of the server process's footprint (footprint(1)) from idle to after loading the model and
+# transcribing python/tests/fixtures/jfk.wav once; the largest of three fresh starts (1733, 1765, 1764 MB).
+# Used for the memory budget.
 [backends.measured]
-footprint_mb = 1825
+footprint_mb = 1765
