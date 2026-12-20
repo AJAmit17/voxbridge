@@ -34,6 +34,10 @@ export default defineConfig({
         // The microphone hears this file, so recording is tested with real speech.
         `--use-file-for-fake-audio-capture=${jfk}`,
         "--autoplay-policy=no-user-gesture-required",
+        // Play into a stream that only keeps time, never into this machine's output device: a
+        // device held by another app or stalled would stop the audio clock, and with it every
+        // test that waits for speech to finish playing.
+        "--disable-audio-output",
       ],
     },
   },
