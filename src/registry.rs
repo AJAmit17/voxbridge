@@ -103,12 +103,21 @@ pub struct Backend {
     pub measured: Option<Measured>,
 }
 
+/// Where a backend has run. The CPU-only Linux platforms are named by architecture, because a
+/// measurement on one says nothing about the other.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
-#[serde(rename_all = "kebab-case")]
 pub enum Platform {
+    #[serde(rename = "macos-arm64")]
     MacosArm64,
+    /// Linux built with the `cuda` feature, on an NVIDIA GPU.
+    #[serde(rename = "linux-cuda")]
     LinuxCuda,
-    LinuxCpu,
+    /// Linux on 64-bit ARM, CPU only.
+    #[serde(rename = "linux-arm64")]
+    LinuxArm64,
+    /// Linux on x86-64, CPU only.
+    #[serde(rename = "linux-x86_64")]
+    LinuxX86_64,
 }
 
 impl Platform {
@@ -118,8 +127,10 @@ impl Platform {
             Some(Self::MacosArm64)
         } else if cfg!(all(target_os = "linux", feature = "cuda")) {
             Some(Self::LinuxCuda)
-        } else if cfg!(target_os = "linux") {
-            Some(Self::LinuxCpu)
+        } else if cfg!(all(target_os = "linux", target_arch = "aarch64")) {
+            Some(Self::LinuxArm64)
+        } else if cfg!(all(target_os = "linux", target_arch = "x86_64")) {
+            Some(Self::LinuxX86_64)
         } else {
             None
         }
@@ -472,7 +483,7 @@ mod tests {
 
     #[test]
     fn serves_only_the_backend_for_this_platform() {
-        for platform in ["macos-arm64", "linux-cuda", "linux-cpu"] {
+        for platform in ["macos-arm64", "linux-cuda", "linux-arm64", "linux-x86_64"] {
             let m = Manifest::parse(&VALID.replace("macos-arm64", platform)).unwrap();
             let runs_here = Some(m.backends[0].platform) == Platform::current();
             assert_eq!(m.backend_here().is_some(), runs_here, "{platform}");

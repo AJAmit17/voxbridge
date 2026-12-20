@@ -98,8 +98,8 @@ def standin_server(
     models.mkdir()
     here = {
         ("darwin", "arm64"): "macos-arm64",
-        ("linux", "x86_64"): "linux-cpu",
-        ("linux", "aarch64"): "linux-cpu",
+        ("linux", "x86_64"): "linux-x86_64",
+        ("linux", "aarch64"): "linux-arm64",
     }[(sys.platform, platform.machine())]
     command = [
         "python3",
