@@ -125,6 +125,9 @@ pub fn encoder_command(format: &str, sample_rate: u32) -> Option<Command> {
     command
         .args(["-nostdin", "-hide_banner", "-loglevel", "error"])
         .args(["-protocol_whitelist", "pipe"])
+        // The input is fully described, so nothing needs probing. Without these, ffmpeg 7.1
+        // (Debian 13's) reads about 4 s of audio before it encodes any; ffmpeg 9 does not.
+        .args(["-probesize", "32", "-analyzeduration", "0"])
         .args(["-f", "s16le", "-ac", "1", "-ar"])
         .arg(sample_rate.to_string())
         .args(["-i", "pipe:0"])
