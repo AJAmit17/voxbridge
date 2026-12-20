@@ -138,7 +138,7 @@ SYSTEM_MAP = dict(
 
         G("disk", 40, 2480, 2700, 350, "ext", "Local disk"),
         B("cache", 80, 2530, 2620, 110, "ext", "Local model cache\nweights pulled from Hugging Face at a pinned revision; never stored in the repository"),
-        B("vstore", 1500, 2680, 1200, 110, "ext", "Voice store (--data-dir), private to the user:\nconsent recordings, voice samples, audit log"),
+        B("vstore", 1500, 2680, 1200, 110, "ext", "Voice store (--data-dir), private to the user, one server at a time:\nconsent recordings and voice samples (kept only if Silero finds speech), audit log"),
 
         # clients -> gateway
         A("sdk", "gateway", "HTTP + SSE:\nOpenAI audio\nAPI calls", sp=460, at=(0, 645)),
@@ -156,6 +156,8 @@ SYSTEM_MAP = dict(
         # gateway -> core modules
         A("gateway", "audio", "in-process:\nupload bytes in,\nPCM / audio out", sp=260),
         A("gateway", "session", "in-process:\nrealtime events\nin and out", sp=740),
+        A("gateway", "vad", "in-process:\nnew consents and\nsamples, 16 kHz\nframes -> speech\nprobability", e="l", sp=500,
+          via=[(500, 1370), (60, 1370), (60, 1560)], at=(500, 1300)),
         A("gateway", "router", "in-process call:\ntask, model id,\ninput -> results", sp=1580),
         A("session", "router", "in-process:\nPCM frames, turns\ntext to speak", s="r", e="l"),
         A("router", "registry", "in-process:\nmodel id ->\nmanifest", s="r", e="l", sf=0.5, ep=1170),
