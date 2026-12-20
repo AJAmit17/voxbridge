@@ -7,6 +7,7 @@ pub mod indic_conformer;
 pub mod manager;
 pub mod realtime;
 pub mod registry;
+pub mod segment;
 #[cfg(test)]
 mod standin;
 pub mod stt;

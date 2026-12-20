@@ -429,6 +429,14 @@ mod tests {
         IndicConformer::new(&dir).unwrap()
     }
 
+    // Agreement with the reference beyond this clip, checked 2026-12-20: on 120 human utterances
+    // from the Google FLEURS test split (google/fleurs revision
+    // 70bb2e84b976b7e960aa89f1c648e09c59f894dd), 24 each of Hindi, Kannada, Tamil, Telugu and
+    // Malayalam, 5.2 to 29.8 s, as 16-bit 16 kHz WAV, this adapter's CTC transcripts equal those
+    // of `model_onnx.py`'s CTC path (front end `assets/preprocessor.ts` on PyTorch 2.8) exactly,
+    // 120 of 120. Per language, 12 were chosen by python/bench/fleurs.py's SELECTION (the first
+    // 12 of at most 30 s) and 12 by ascending sentence id (first recording by file name, at most
+    // 30 s). Dataset audio is not in the repository.
     #[test]
     #[ignore = "needs the gated indic-conformer-600m weights (2.5 GB)"]
     fn transcribes_as_the_reference_script_does_and_stops_when_cancelled() {

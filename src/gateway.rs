@@ -28,6 +28,7 @@ use crate::audio::{self, AudioError};
 use crate::manager::{InUse, ModelManager, UseError};
 use crate::realtime;
 use crate::registry::{Manifest, Task};
+use crate::segment;
 use crate::supervisor::StartError;
 
 /// OpenAI's own upload limit for transcription.
@@ -792,7 +793,10 @@ async fn transcribe(
             format!("model `{model_id}` does not detect the language; send `language`"),
         ));
     }
-    let max_seconds = manifest.max_audio_seconds;
+    // A model with a limit gets longer audio in pieces cut at pauses (`segment::split`).
+    let max_samples = manifest
+        .max_audio_seconds
+        .map(|s| (s * f64::from(crate::INPUT_SAMPLE_RATE)) as usize);
 
     // Dropped with this future, which happens when the client disconnects: the blocking
     // work below then sees the flag and stops.
@@ -803,26 +807,36 @@ async fn transcribe(
         .await
         .map_err(ApiError::unavailable)?;
     let loading = in_use.loading();
-    let (transcript, duration) = tokio::task::spawn_blocking(move || {
-        let _in_use = in_use;
-        let samples = audio::decode(&file, &flag)?;
-        drop(file);
-        let duration = samples.len() as f64 / f64::from(crate::INPUT_SAMPLE_RATE);
-        if let Some(max) = max_seconds
-            && duration > max
-        {
-            return Err(ApiError::invalid(
-                "file",
-                format!("audio is {duration:.1} seconds; this model takes at most {max} seconds"),
-            ));
-        }
-        let transcript = stt
-            .transcribe(&samples, language.as_deref(), &flag)
-            .map_err(ApiError::internal)?;
-        Ok::<_, ApiError>((transcript, duration))
+    // The hold on the model goes into each piece of blocking work, so that it outlives the work
+    // even when the client leaves first.
+    let decoding = flag.clone();
+    let (samples, in_use) = tokio::task::spawn_blocking(move || {
+        let samples = audio::decode(&file, &decoding)?;
+        Ok::<_, ApiError>((samples, in_use))
     })
     .await
     .map_err(ApiError::internal)??;
+    let duration = samples.len() as f64 / f64::from(crate::INPUT_SAMPLE_RATE);
+    let detector = if segment::needs_splitting(max_samples, samples.len()) {
+        Some(models.detector().await.map_err(ApiError::internal)?)
+    } else {
+        None
+    };
+    let transcript = tokio::task::spawn_blocking(move || {
+        let _in_use = in_use;
+        let mut detector = detector;
+        segment::transcribe(
+            &*stt,
+            &samples,
+            language.as_deref(),
+            max_samples,
+            detector.as_deref_mut(),
+            &flag,
+        )
+    })
+    .await
+    .map_err(ApiError::internal)?
+    .map_err(ApiError::internal)?;
     drop(cancel);
 
     let mut response = match format {
