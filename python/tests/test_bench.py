@@ -6,7 +6,7 @@ from pathlib import Path
 
 import pytest
 
-from bench import cache, report, scoring
+from bench import cache, report, run, scoring
 from bench.fleurs import Utterance, choose, wav_seconds
 from bench.normalize import RULES, foreign_script_rate, normalize
 
@@ -358,6 +358,30 @@ def test_markdown_states_counts_and_flags_small_rows() -> None:
         assemble({(DS, "hi"): utts}, stt)
     )
     assert "better" not in text.lower()
+
+
+def test_markdown_says_where_each_revision_came_from() -> None:
+    models = {
+        "whisper": MODELS["whisper"] | {"id": "whisper", "revision_source": "served"},
+        "conformer": MODELS["conformer"]
+        | {"id": "conformer", "revision_source": "manifest file"},
+    }
+    utts = [utt(i) for i in range(3)]
+    stt = {m: {report.stt_key(u): stt_record(u, u.text) for u in utts} for m in models}
+    result = assemble({(DS, "hi"): utts}, stt)
+    result["models"] = [models["whisper"], models["conformer"]]
+    text = report.markdown(result)
+    assert "**whisper**: `None` at revision `w1`, as the server lists it." in text
+    assert "**conformer**: `None` at revision `c1`, read from a manifest file" in text
+
+
+def test_paths_are_resolved_before_the_server_starts_elsewhere(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    args = run.parse(["--binary", "target/release/voxbridge", "--models-dir", "m"])
+    assert args.binary == tmp_path / "target/release/voxbridge"
+    assert args.models_dir == tmp_path / "m"
 
 
 SAMPLE = Path(__file__).resolve().parents[1] / "bench" / "sample_report.json"

@@ -407,6 +407,18 @@ def markdown(report: dict) -> str:
                 f"  - {language}: {counts['selected']} chosen of {counts['pool']} eligible "
                 f"sentences ({counts['with_digits']} left out for digits in the reference)."
             )
+    lines += ["", "## Models", ""]
+    for m in report["models"]:
+        source = (
+            "as the server lists it"
+            if m.get("revision_source") == "served"
+            else "read from a manifest file on disk, which the server may not have run: "
+            "it did not list its revision"
+        )
+        lines.append(
+            f"- **{m['id']}**: `{m.get('repository')}` at revision `{m.get('revision')}`, "
+            f"{source}."
+        )
     lines += [
         "",
         "## Speech-to-text",
