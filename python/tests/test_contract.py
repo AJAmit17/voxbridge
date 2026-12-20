@@ -29,6 +29,7 @@ import signal
 import socket
 import subprocess
 import sys
+import threading
 import time
 import tomllib
 import urllib.error
@@ -609,3 +610,154 @@ def test_models_lists_every_manifest(server: str) -> None:
     # Weights a model needs from other repositories are listed with their own license.
     maya = next(m for m in listed if m["id"] == TTS_MODEL)
     assert maya["requires"] == manifest(TTS_MODEL)["requires"]
+
+
+# Live sessions: WS /v1/realtime, through the official client's realtime support, which speaks the
+# transcription form of the protocol when connected with `intent=transcription`.
+
+LIVE_TIMEOUT_S = 120
+# 50 ms of 24 kHz 16-bit audio: what LiveKit sends in each append.
+LIVE_CHUNK_BYTES = 2400
+# Words each live transcript must contain. Turn detection cuts the JFK clip at its pauses, and
+# whisper-tiny hears the one-second utterance "ask not" alone as "as not", so the English check
+# uses words from longer utterances.
+LIVE_WORDS = {"en": ["fellow americans", "your country"], "hi": CLIPS["hi"][1]}
+
+
+def pcm_24k(path: Path) -> bytes:
+    """A 16 kHz 16-bit mono WAV as the protocol's input: 24 kHz 16-bit mono PCM."""
+    with wave.open(str(path)) as w:
+        assert (w.getframerate(), w.getnchannels(), w.getsampwidth()) == (16_000, 1, 2)
+        samples = array.array("h", w.readframes(w.getnframes()))
+    out = array.array("h")
+    last = len(samples) - 1
+    for i in range(len(samples) * 3 // 2):
+        j, frac = divmod(i * 2, 3)
+        a, b = samples[j], samples[min(j + 1, last)]
+        out.append(round(a + (b - a) * frac / 3))
+    return out.tobytes()
+
+
+def live_session(
+    client: openai.OpenAI, transcription: dict, audio: bytes
+) -> list[dict]:
+    """Every event of a session that streams `audio` with server turn detection, then ends as
+    LiveKit ends a stream: a commit with an id, then a clear, then the outstanding results."""
+    events = []
+    with client.realtime.connect(extra_query={"intent": "transcription"}) as connection:
+        # A hung server fails the test instead of hanging it.
+        watchdog = threading.Timer(LIVE_TIMEOUT_S, connection.close)
+        watchdog.start()
+        try:
+            events.append(connection.recv().to_dict())
+            session = {
+                "type": "transcription",
+                "audio": {
+                    "input": {
+                        "format": {"type": "audio/pcm", "rate": 24_000},
+                        "transcription": transcription,
+                        "turn_detection": {"type": "server_vad"},
+                    }
+                },
+            }
+            connection.session.update(session=session)
+            for start in range(0, len(audio), LIVE_CHUNK_BYTES):
+                chunk = audio[start : start + LIVE_CHUNK_BYTES]
+                connection.input_audio_buffer.append(
+                    audio=base64.b64encode(chunk).decode()
+                )
+            connection.input_audio_buffer.commit(event_id="final")
+            connection.input_audio_buffer.clear()
+            committed, finished, cleared = 0, 0, False
+            for event in connection:
+                event = event.to_dict()
+                events.append(event)
+                kind = event["type"]
+                committed += kind == "input_audio_buffer.committed"
+                finished += kind.startswith(
+                    "conversation.item.input_audio_transcription."
+                ) and kind.endswith((".completed", ".failed"))
+                cleared |= kind == "input_audio_buffer.cleared"
+                if cleared and finished == committed:
+                    break
+        finally:
+            watchdog.cancel()
+    return events
+
+
+@pytest.mark.parametrize("model", STT_MODELS)
+def test_live_transcription(client: openai.OpenAI, model: str) -> None:
+    language = clip_language(model)
+    # A second of silence after the clip ends its last utterance.
+    audio = pcm_24k(CLIPS[language][0]) + bytes(2 * 24_000)
+    events = live_session(client, {"model": model, "language": language}, audio)
+    kinds = [e["type"] for e in events]
+    assert kinds[:2] == ["session.created", "session.updated"], kinds
+    updated = events[1]["session"]["audio"]["input"]
+    assert updated["transcription"]["model"] == model
+    assert updated["turn_detection"]["type"] == "server_vad"
+
+    # Each utterance: started, stopped, committed, then its transcript, in that order.
+    items = [
+        e["item_id"] for e in events if e["type"] == "input_audio_buffer.committed"
+    ]
+    assert items, kinds
+    for item in items:
+        order = [
+            e["type"].rsplit(".", 1)[-1] for e in events if e.get("item_id") == item
+        ]
+        assert order == [
+            "speech_started",
+            "speech_stopped",
+            "committed",
+            "delta",
+            "completed",
+        ], (item, order)
+    completed = {
+        e["item_id"]: e
+        for e in events
+        if e["type"] == "conversation.item.input_audio_transcription.completed"
+    }
+    for e in completed.values():
+        assert e["usage"]["type"] == "duration" and e["usage"]["seconds"] > 0
+    text = " ".join(completed[item]["transcript"] for item in items).lower()
+    assert all(word in text for word in LIVE_WORDS[language]), text
+
+    # The final commit found nothing left: server turn detection had committed it all.
+    errors = [e["error"] for e in events if e["type"] == "error"]
+    assert [(e["code"], e["event_id"]) for e in errors] == [
+        ("input_audio_buffer_commit_empty", "final")
+    ], errors
+    assert "input_audio_buffer.cleared" in kinds
+
+
+def test_live_session_refusals(client: openai.OpenAI) -> None:
+    with client.realtime.connect(extra_query={"intent": "transcription"}) as connection:
+        watchdog = threading.Timer(LIVE_TIMEOUT_S, connection.close)
+        watchdog.start()
+        try:
+            assert connection.recv().type == "session.created"
+            connection.session.update(
+                session={
+                    "type": "transcription",
+                    "audio": {"input": {"transcription": {"model": "no-such-model"}}},
+                },
+                event_id="bad-model",
+            )
+            error = connection.recv()
+            assert error.type == "error"
+            assert (error.error.code, error.error.event_id) == (
+                "model_not_found",
+                "bad-model",
+            )
+            # VoxBridge has no language model to answer with.
+            connection.response.create(event_id="respond")
+            error = connection.recv()
+            assert error.type == "error"
+            assert error.error.event_id == "respond"
+            assert "language model" in error.error.message
+            # The session is still open.
+            connection.input_audio_buffer.clear()
+            assert connection.recv().type == "input_audio_buffer.cleared"
+        finally:
+            watchdog.cancel()
