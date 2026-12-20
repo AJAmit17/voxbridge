@@ -8,10 +8,17 @@ dependencies = []
 mlx = [
     "mlx-audio==0.6.12",
 ]
+bench = [
+    "jiwer>=4.0.0",
+]
 
 [dependency-groups]
 dev = [
+    "jiwer>=4.0.0",
     "openai>=3.74.1",
     "pytest>=9.2.0",
     "ruff>=0.17.8",
 ]
+
+[tool.pytest.ini_options]
+pythonpath = ["."]
