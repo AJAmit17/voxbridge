@@ -6,6 +6,9 @@ use std::time::{Duration, Instant};
 
 use crate::registry::{Platform, Registry};
 
+/// Held by tests that run speech encoders, so a test can count the ones it caused.
+pub static ENCODERS: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
 pub const SCRIPT: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/python/workers/standin.py");
 
 /// A directory holding one manifest per stand-in model; removed on drop.

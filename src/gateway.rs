@@ -281,33 +281,35 @@ async fn speak(
             ));
         }
     };
-    // Started before any worker, so a server without ffmpeg says so first. Killed on drop.
-    let encoder = match audio::encoder_command(format_name, crate::SPEECH_SAMPLE_RATE) {
-        Some(command) => Some(
+    // A server without ffmpeg says so before any worker starts. Nothing is spawned yet.
+    let encoder = audio::encoder_command(format_name, crate::SPEECH_SAMPLE_RATE);
+    if encoder.is_some() && !audio::on_path("ffmpeg") {
+        return Err(ApiError::invalid(
+            "response_format",
+            format!(
+                "response_format `{format_name}` needs ffmpeg, which is not installed on the \
+                 server; use wav or pcm"
+            ),
+        ));
+    }
+
+    let (worker, in_use) = models
+        .text_to_speech(id)
+        .await
+        .map_err(ApiError::unavailable)?;
+    // Only now that the request has its turn, so requests waiting for one hold no process.
+    // Killed on drop; `stream_speech` kills and reaps it.
+    let encoder = encoder
+        .map(|command| {
             tokio::process::Command::from(command)
                 .stdin(Stdio::piped())
                 .stdout(Stdio::piped())
                 .stderr(Stdio::piped())
                 .kill_on_drop(true)
                 .spawn()
-                .map_err(|e| match e.kind() {
-                    std::io::ErrorKind::NotFound => ApiError::invalid(
-                        "response_format",
-                        format!(
-                            "response_format `{format_name}` needs ffmpeg, which is not \
-                             installed on the server; use wav or pcm"
-                        ),
-                    ),
-                    _ => ApiError::internal(format!("starting the encoder: {e}")),
-                })?,
-        ),
-        None => None,
-    };
-
-    let (worker, in_use) = models
-        .text_to_speech(id)
-        .await
-        .map_err(ApiError::unavailable)?;
+        })
+        .transpose()
+        .map_err(|e| ApiError::internal(format!("starting the encoder: {e}")))?;
     let speech = Speech {
         model: id,
         input: &body.input,
@@ -777,7 +779,7 @@ mod tests {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
     use super::*;
-    use crate::standin::Standins;
+    use crate::standin::{ENCODERS, Standins};
 
     /// Serve stand-in models on a free port; returns the base URL.
     async fn serve(models: Arc<ModelManager>) -> String {
@@ -829,6 +831,7 @@ mod tests {
 
     #[tokio::test]
     async fn speech_streams_each_format_and_hides_worker_errors() {
+        let _encoders = ENCODERS.lock().await;
         let (_standins, models, base) = server("gateway", &[("tone", 10, &[])]).await;
 
         let wav = speak(&base, tone(json!({"response_format": "wav"}))).await;
@@ -942,6 +945,7 @@ mod tests {
     /// chunk has arrived.
     #[tokio::test]
     async fn the_first_audio_reaches_the_client_before_the_worker_finishes() {
+        let _encoders = ENCODERS.lock().await;
         let gate = std::env::temp_dir().join(format!("voxbridge-gate-{}", std::process::id()));
         let _ = std::fs::remove_file(&gate);
         let gate_arg = gate.display().to_string();
@@ -987,7 +991,8 @@ mod tests {
         stream
     }
 
-    /// Encoders this test process runs now.
+    /// Encoders this test process runs now. Tests that start encoders hold [`ENCODERS`], so the
+    /// list is their own.
     fn encoders() -> Vec<u32> {
         let ps = std::process::Command::new("ps")
             .args(["-A", "-o", "pid=,ppid=,args="])
@@ -1007,6 +1012,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_client_that_disconnects_stops_the_worker_and_the_encoder() {
+        let _encoders = ENCODERS.lock().await;
         let long = &["--seconds", "600"][..];
         let (standins, models, base) = server("gateway-gone", &[("tone", 10, long)]).await;
         for format in ["pcm", "mp3"] {
@@ -1035,6 +1041,35 @@ mod tests {
                 "{format}: the encoder outlived the request"
             );
         }
+        models.shutdown().await;
+    }
+
+    /// Requests queued for a busy model hold no encoder: one starts only once its request has
+    /// the model's turn.
+    #[tokio::test]
+    async fn an_encoder_starts_only_once_its_request_has_a_turn() {
+        let _encoders = ENCODERS.lock().await;
+        let long = &["--seconds", "600"][..];
+        let (_standins, models, base) = server("gateway-queued", &[("tone", 10, long)]).await;
+        // The model's one turn, held by a request that keeps reading.
+        let mut first = speak(&base, tone(json!({"response_format": "pcm"}))).await;
+        let reader = tokio::spawn(async move { while let Ok(Some(_)) = first.chunk().await {} });
+        let queued = tokio::spawn({
+            let base = base.clone();
+            async move {
+                let body = tone(json!({"response_format": "mp3"}));
+                speak(&base, body).await.status()
+            }
+        });
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        let running = encoders();
+        assert!(
+            running.is_empty(),
+            "encoders for a request still waiting: {running:?}"
+        );
+        // It never gets the turn.
+        assert_eq!(queued.await.unwrap(), StatusCode::SERVICE_UNAVAILABLE);
+        reader.abort();
         models.shutdown().await;
     }
 
@@ -1092,6 +1127,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_worker_that_dies_mid_stream_fails_the_response() {
+        let _encoders = ENCODERS.lock().await;
         let dies = &["--die-after", "3"][..];
         let (standins, models, base) = server("gateway-dies", &[("tone", 10, dies)]).await;
         for format in ["pcm", "mp3", "wav"] {

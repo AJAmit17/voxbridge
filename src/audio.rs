@@ -133,6 +133,17 @@ pub fn encoder_command(format: &str, sample_rate: u32) -> Option<Command> {
     Some(command)
 }
 
+/// Whether `program` is an executable file in a directory on `PATH`. Spawns nothing.
+pub fn on_path(program: &str) -> bool {
+    use std::os::unix::fs::PermissionsExt;
+    std::env::var_os("PATH").is_some_and(|path| {
+        std::env::split_paths(&path).any(|dir| {
+            std::fs::metadata(dir.join(program))
+                .is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
+        })
+    })
+}
+
 /// A WAV header for 16-bit mono PCM of unknown length, sent before audio that is still being
 /// generated. Both sizes are the maximum, as streaming WAV writers do; readers take the data
 /// up to the end of the stream.
@@ -363,6 +374,7 @@ mod tests {
     /// Each encoded speech format decodes back to the second of audio it was given.
     #[test]
     fn every_encoded_format_decodes_to_its_full_length() {
+        let _encoders = crate::standin::ENCODERS.blocking_lock();
         let pcm: Vec<u8> = (0..24_000)
             .flat_map(|i| {
                 let t = i as f32 / 24_000.0;
@@ -399,6 +411,13 @@ mod tests {
             );
         }
         assert!(encoder_command("wav", 24_000).is_none());
+    }
+
+    #[test]
+    fn finds_programs_on_the_path() {
+        assert!(on_path("ffmpeg"));
+        assert!(on_path("sh"));
+        assert!(!on_path("voxbridge-no-such-program"));
     }
 
     #[test]
