@@ -9,7 +9,8 @@ use std::time::Duration;
 use anyhow::{Context, anyhow, bail};
 use axum::body::{Body, Bytes};
 use axum::extract::multipart::MultipartError;
-use axum::extract::rejection::JsonRejection;
+use axum::extract::multipart::MultipartRejection;
+use axum::extract::rejection::{JsonRejection, QueryRejection};
 use axum::extract::{DefaultBodyLimit, Multipart, Path, Query, Request, State};
 use axum::http::uri::Authority;
 use axum::http::{HeaderMap, StatusCode, header};
@@ -127,6 +128,15 @@ fn router_with(
             post(speak).layer(DefaultBodyLimit::max(MAX_SPEECH_BODY_BYTES)),
         )
         .layer(DefaultBodyLimit::max(MAX_UPLOAD_BYTES))
+        .method_not_allowed_fallback(|| async {
+            ApiError {
+                status: StatusCode::METHOD_NOT_ALLOWED,
+                message: "this path does not take that method".to_owned(),
+                param: None,
+                code: None,
+                retry_after: false,
+            }
+        })
         .layer(Extension(voices))
         .layer(Extension(detectors))
         .with_state(models.clone())
@@ -250,8 +260,9 @@ struct VoicesQuery {
 async fn list_voices(
     State(models): State<Arc<ModelManager>>,
     Extension(voices): Extension<Arc<Voices>>,
-    Query(query): Query<VoicesQuery>,
+    query: Result<Query<VoicesQuery>, QueryRejection>,
 ) -> Result<Json<Value>, ApiError> {
+    let Query(query) = query?;
     let clones = match &query.model {
         Some(id) => clones(find_model(&models, id)?),
         None => true,
@@ -433,8 +444,9 @@ fn full(kind: &str) -> ApiError {
 async fn create_consent(
     Extension(voices): Extension<Arc<Voices>>,
     Extension(detectors): Extension<Detectors>,
-    mut multipart: Multipart,
+    multipart: Result<Multipart, MultipartRejection>,
 ) -> Result<Json<Value>, ApiError> {
+    let mut multipart = multipart?;
     let (mut name, mut language, mut file) = (None, None, None);
     while let Some(field) = multipart.next_field().await? {
         match field.name().unwrap_or_default() {
@@ -482,8 +494,9 @@ struct ListQuery {
 /// `GET /v1/audio/voice_consents`: OpenAI's cursor page, oldest first.
 async fn list_consents(
     Extension(voices): Extension<Arc<Voices>>,
-    Query(query): Query<ListQuery>,
+    query: Result<Query<ListQuery>, QueryRejection>,
 ) -> Result<Json<Value>, ApiError> {
+    let Query(query) = query?;
     let limit = query.limit.unwrap_or(20);
     if !(1..=100).contains(&limit) {
         return Err(ApiError::invalid("limit", "`limit` must be 1 to 100"));
@@ -582,8 +595,9 @@ async fn delete_consent(
 async fn create_voice(
     Extension(voices): Extension<Arc<Voices>>,
     Extension(detectors): Extension<Detectors>,
-    mut multipart: Multipart,
+    multipart: Result<Multipart, MultipartRejection>,
 ) -> Result<Json<Value>, ApiError> {
+    let mut multipart = multipart?;
     let (mut name, mut consent, mut file) = (None, None, None);
     let (mut transcript, mut language) = (None, None);
     while let Some(field) = multipart.next_field().await? {
@@ -1163,8 +1177,9 @@ enum ResponseFormat {
 
 async fn transcribe(
     State(models): State<Arc<ModelManager>>,
-    mut multipart: Multipart,
+    multipart: Result<Multipart, MultipartRejection>,
 ) -> Result<Response, ApiError> {
+    let mut multipart = multipart?;
     let mut file = None;
     let mut model = None;
     let mut language = None;
@@ -1370,6 +1385,34 @@ impl From<MultipartError> for ApiError {
             code: None,
             retry_after: false,
         }
+    }
+}
+
+/// A query string, or a multipart body, that cannot be read: the client's mistake, in OpenAI's
+/// error shape rather than axum's plain text.
+fn unreadable(status: StatusCode, message: String) -> ApiError {
+    ApiError {
+        status: if status.is_server_error() {
+            status
+        } else {
+            StatusCode::BAD_REQUEST
+        },
+        message,
+        param: None,
+        code: None,
+        retry_after: false,
+    }
+}
+
+impl From<QueryRejection> for ApiError {
+    fn from(error: QueryRejection) -> Self {
+        unreadable(error.status(), error.body_text())
+    }
+}
+
+impl From<MultipartRejection> for ApiError {
+    fn from(error: MultipartRejection) -> Self {
+        unreadable(error.status(), error.body_text())
     }
 }
 
@@ -2346,6 +2389,45 @@ mod tests {
         assert_eq!(files(&data), ["audit.log"]);
         let (_, listed) = get_json(&base, "/v1/audio/voices?model=tone").await;
         assert_eq!(listed["data"].as_array().unwrap().len(), 3);
+        models.shutdown().await;
+    }
+
+    /// Fails if a malformed query, a malformed multipart body or an unsupported method is
+    /// answered in any shape but OpenAI's error object.
+    #[tokio::test]
+    async fn malformed_requests_get_openais_error_shape() {
+        let (_standins, models, base) = server("gateway-shapes", &[]).await;
+        let client = reqwest::Client::new();
+        let voice = format!("/v1/audio/voices/voice_{}", "0".repeat(32));
+        for (request, status) in [
+            (
+                client.get(format!("{base}/v1/audio/voice_consents?limit=abc")),
+                400,
+            ),
+            (
+                client
+                    .post(format!("{base}/v1/audio/voice_consents"))
+                    .header(header::CONTENT_TYPE, "multipart/form-data")
+                    .body("no boundary"),
+                400,
+            ),
+            (
+                client
+                    .post(format!("{base}/v1/audio/transcriptions"))
+                    .header(header::CONTENT_TYPE, "text/plain")
+                    .body("not multipart"),
+                400,
+            ),
+            (client.get(format!("{base}{voice}")), 405),
+            (client.put(format!("{base}/v1/audio/voice_consents")), 405),
+        ] {
+            let response = request.send().await.unwrap();
+            let url = response.url().to_string();
+            assert_eq!(response.status().as_u16(), status, "{url}");
+            let body: Value = response.json().await.expect("a JSON body");
+            assert!(body["error"]["message"].is_string(), "{url}: {body}");
+            assert_eq!(body["error"]["type"], "invalid_request_error", "{url}");
+        }
         models.shutdown().await;
     }
 
