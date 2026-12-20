@@ -396,11 +396,10 @@ async fn list_consents(
         return Err(ApiError::invalid("limit", "`limit` must be 1 to 100"));
     }
     let all = blocking(move || Ok(voices.consents()?)).await?;
+    // Ids sort in creation order, so a cursor whose consent has since been deleted still places
+    // the page.
     let start = match &query.after {
-        Some(after) => all
-            .iter()
-            .position(|c| c.id == *after)
-            .map_or(all.len(), |i| i + 1),
+        Some(after) => all.partition_point(|c| c.id <= *after),
         None => 0,
     };
     let page = &all[start..(start + limit).min(all.len())];
@@ -2118,7 +2117,7 @@ mod tests {
             .collect()
     }
 
-    /// Every file under `dir`, relative to it.
+    /// Every file under `dir`, relative to it, but the store's empty lock file.
     fn files(dir: &std::path::Path) -> Vec<String> {
         let mut found = Vec::new();
         let mut pending = vec![dir.to_owned()];
@@ -2127,7 +2126,7 @@ mod tests {
                 let path = entry.unwrap().path();
                 if path.is_dir() {
                     pending.push(path);
-                } else {
+                } else if path != dir.join("lock") {
                     found.push(path.strip_prefix(dir).unwrap().display().to_string());
                 }
             }
@@ -2230,6 +2229,48 @@ mod tests {
         assert_eq!(files(&data), ["audit.log"]);
         let (_, listed) = get_json(&base, "/v1/audio/voices?model=tone").await;
         assert_eq!(listed["data"].as_array().unwrap().len(), 3);
+        models.shutdown().await;
+    }
+
+    /// Fails if a page skips consents, or orders those made in one second at random, or a cursor
+    /// whose consent has been deleted ends the list.
+    #[tokio::test]
+    async fn consent_pages_keep_their_order_past_a_deleted_cursor() {
+        let (_standins, models, base) = server("gateway-pages", &[]).await;
+        let mut made = Vec::new();
+        for _ in 0..6 {
+            made.push(new_consent(&base).await);
+        }
+        let ids = |page: &Value| -> Vec<String> {
+            page["data"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|c| c["id"].as_str().unwrap().to_owned())
+                .collect()
+        };
+        let (_, first) = get_json(&base, "/v1/audio/voice_consents?limit=2").await;
+        assert_eq!(ids(&first), made[..2]);
+        assert_eq!(first["has_more"], true);
+        // The cursor's own consent goes; the next page still starts after it.
+        let cursor = first["last_id"].as_str().unwrap();
+        assert_eq!(
+            delete(&base, &format!("/v1/audio/voice_consents/{cursor}"))
+                .await
+                .0,
+            StatusCode::OK
+        );
+        let (_, rest) = get_json(
+            &base,
+            &format!("/v1/audio/voice_consents?after={cursor}&limit=3"),
+        )
+        .await;
+        assert_eq!(ids(&rest), made[2..5]);
+        assert_eq!(rest["has_more"], true);
+        let last = rest["last_id"].as_str().unwrap();
+        let (_, end) = get_json(&base, &format!("/v1/audio/voice_consents?after={last}")).await;
+        assert_eq!(ids(&end), made[5..]);
+        assert_eq!(end["has_more"], false);
         models.shutdown().await;
     }
 

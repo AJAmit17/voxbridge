@@ -5,23 +5,30 @@
 //! speaker, made under one consent. A speech request names a voice by its id. Voice recordings
 //! are biometric data, so:
 //!
-//! - every identifier is random and chosen here (`cons_` or `voice_` and 32 hex digits); no
-//!   client-supplied string becomes part of a path, and an id that is not exactly that shape is
-//!   never looked up;
+//! - every identifier is chosen here (`cons_` or `voice_` and 32 hex digits: 16 of the creation
+//!   time in nanoseconds, strictly increasing, then 16 random), so ids sort in creation order and
+//!   a list cursor stays valid after its entry is deleted; no client-supplied string becomes part
+//!   of a path, and an id that is not exactly that shape is never looked up;
 //! - directories are private to the user (0700) and files too (0600); recordings are stored as
 //!   the WAV this module writes from decoded samples, never as the bytes a client sent;
-//! - an entry is written under a staging name and renamed into place, and removed by renaming it
-//!   out of place first, so a crash leaves no half-written entry in use; leftovers are swept when
-//!   the store opens;
+//! - an entry is written under a staging name (`.new-<id>`) and renamed into place, and removed
+//!   by renaming it out of place first (`.gone-<id>`), so a crash leaves no half-written entry in
+//!   use; leftovers of exactly those names are swept when the store opens, and nothing else is
+//!   touched;
+//! - one server at a time: the store holds an exclusive lock on `lock` for as long as it is open,
+//!   and a second server on the same directory refuses to start;
 //! - deleting a consent deletes every voice made under it: what remains of the speaker is then
 //!   nothing at all. Deleting a voice keeps its consent, as OpenAI's does;
 //! - a voice is usable only while its consent is complete: its record parses with every field
 //!   filled and its recording is on disk;
 //! - creating and deleting either, and every synthesis in a stored voice, appends one line to
-//!   `audit.log`: time, event, ids, model. Never audio, names or text.
+//!   `audit.log`: time, event, ids, model. Never audio, names or text. A creation or synthesis
+//!   whose line cannot be written does not happen; a deletion happens anyway (revoking must not
+//!   depend on the log) and the failure goes to the server log.
 //!
 //! ```text
-//! <data dir>/                         0700
+//! <data dir>/                         0700, the user's own, not a symbolic link
+//!   lock                              0600, empty; locked while a server runs
 //!   audit.log                         0600, JSON lines
 //!   consents/cons_<32 hex>/           0700
 //!     consent.json  recording.wav     0600
@@ -35,6 +42,7 @@
 
 use std::fs::{DirBuilder, File, OpenOptions};
 use std::io::{self, BufWriter, Write};
+use std::os::unix::fs::MetadataExt;
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
@@ -58,8 +66,9 @@ pub const MAX_TRANSCRIPT_CHARS: usize = 1000;
 const CONSENTS: &str = "consents";
 const VOICES: &str = "voices";
 const AUDIT: &str = "audit.log";
-/// Entries being written or removed start with this; nothing that does is ever read.
-const STAGING: char = '.';
+const LOCK: &str = "lock";
+/// Names of entries being written or removed: this and an id.
+const STAGED: [&str; 2] = [".new-", ".gone-"];
 
 /// A consent recording's record, as listed. The recording itself is never served.
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -114,29 +123,73 @@ impl From<io::Error> for Refusal {
 pub struct Voices {
     root: PathBuf,
     /// Held for every operation: they are small, and a consent deleted while a voice is made
-    /// under it must not leave that voice behind.
-    lock: Mutex<()>,
+    /// under it must not leave that voice behind. It holds the last id's time, in nanoseconds.
+    lock: Mutex<u64>,
+    /// Locked exclusively while open, so no other server works on the same directory: the mutex
+    /// above guards this process only.
+    _lock_file: File,
 }
 
 impl Voices {
     /// Open the store under `root`, creating it private to this user, and sweep what an
     /// interrupted write or removal left behind.
     pub fn open(root: &Path) -> io::Result<Self> {
+        let shown = root.display();
+        // SAFETY: geteuid cannot fail and touches no memory.
+        let user = unsafe { libc::geteuid() };
         for dir in [root.to_owned(), root.join(CONSENTS), root.join(VOICES)] {
             DirBuilder::new().recursive(true).mode(0o700).create(&dir)?;
+            let found = std::fs::symlink_metadata(&dir)?;
+            if !found.is_dir() {
+                return Err(io::Error::other(format!(
+                    "{} is a symbolic link or not a directory; give the data directory's real path",
+                    dir.display()
+                )));
+            }
+            if found.uid() != user {
+                return Err(io::Error::other(format!(
+                    "{} belongs to another user; the data directory must be this user's own",
+                    dir.display()
+                )));
+            }
             std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700))?;
         }
+        let lock_file = OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW)
+            .open(root.join(LOCK))?;
+        if let Err(e) = lock_file.try_lock() {
+            return Err(match e {
+                std::fs::TryLockError::WouldBlock => io::Error::other(format!(
+                    "another VoxBridge server is using the data directory {shown}; \
+                     stop it or give this one another --data-dir"
+                )),
+                std::fs::TryLockError::Error(e) => e,
+            });
+        }
+        let mut last = 0;
         for kind in [CONSENTS, VOICES] {
+            let prefix = if kind == CONSENTS { "cons_" } else { "voice_" };
             for entry in std::fs::read_dir(root.join(kind))? {
-                let entry = entry?;
-                if entry.file_name().to_string_lossy().starts_with(STAGING) {
-                    std::fs::remove_dir_all(entry.path())?;
+                let name = entry?.file_name().to_string_lossy().into_owned();
+                let staged = STAGED.iter().find_map(|s| name.strip_prefix(s));
+                match staged {
+                    Some(id) if valid(prefix, id) => {
+                        std::fs::remove_dir_all(root.join(kind).join(&name))?
+                    }
+                    Some(_) => {}
+                    None if valid(prefix, &name) => last = last.max(id_time(prefix, &name)),
+                    None => {}
                 }
             }
         }
         Ok(Self {
             root: root.to_owned(),
-            lock: Mutex::new(()),
+            lock: Mutex::new(last),
+            _lock_file: lock_file,
         })
     }
 
@@ -150,13 +203,14 @@ impl Voices {
         language: &str,
         recording: &[f32],
     ) -> Result<Consent, Refusal> {
-        let _held = self.lock.lock().unwrap();
+        let mut last = self.lock.lock().unwrap();
         if self.ids(CONSENTS)?.len() >= MAX_ENTRIES {
             return Err(Refusal::Full);
         }
+        let (id, created_at) = new_id("cons_", &mut last)?;
         let consent = Consent {
-            id: new_id("cons_")?,
-            created_at: now(),
+            id,
+            created_at,
             language: language.to_owned(),
             name: name.to_owned(),
         };
@@ -171,7 +225,7 @@ impl Voices {
         self.complete_consent(id)
     }
 
-    /// Every complete consent, oldest first.
+    /// Every complete consent, oldest first: in id order.
     pub fn consents(&self) -> io::Result<Vec<Consent>> {
         let _held = self.lock.lock().unwrap();
         let mut all: Vec<_> = self
@@ -179,7 +233,7 @@ impl Voices {
             .iter()
             .filter_map(|id| self.complete_consent(id))
             .collect();
-        all.sort_by(|a, b| (a.created_at, &a.id).cmp(&(b.created_at, &b.id)));
+        all.sort_by(|a, b| a.id.cmp(&b.id));
         Ok(all)
     }
 
@@ -223,16 +277,17 @@ impl Voices {
         sample: &[f32],
         transcript: Option<(&str, &str)>,
     ) -> Result<Voice, Refusal> {
-        let _held = self.lock.lock().unwrap();
+        let mut last = self.lock.lock().unwrap();
         if self.complete_consent(consent).is_none() {
             return Err(Refusal::NoConsent);
         }
         if self.ids(VOICES)?.len() >= MAX_ENTRIES {
             return Err(Refusal::Full);
         }
+        let (id, created_at) = new_id("voice_", &mut last)?;
         let voice = Voice {
-            id: new_id("voice_")?,
-            created_at: now(),
+            id,
+            created_at,
             name: name.to_owned(),
             consent: consent.to_owned(),
             transcript: transcript.map(|(text, _)| text.to_owned()),
@@ -245,7 +300,7 @@ impl Voices {
         Ok(voice)
     }
 
-    /// Every voice whose consent is complete, oldest first.
+    /// Every voice whose consent is complete, oldest first: in id order.
     pub fn voices(&self) -> io::Result<Vec<Voice>> {
         let _held = self.lock.lock().unwrap();
         let mut all: Vec<_> = self
@@ -254,7 +309,7 @@ impl Voices {
             .filter_map(|id| self.read_voice(id))
             .filter(|v| self.complete_consent(&v.consent).is_some())
             .collect();
-        all.sort_by(|a, b| (a.created_at, &a.id).cmp(&(b.created_at, &b.id)));
+        all.sort_by(|a, b| a.id.cmp(&b.id));
         Ok(all)
     }
 
@@ -306,12 +361,7 @@ impl Voices {
     /// `<root>/<kind>/<id>`, for an id of exactly the shape this store makes and nothing else.
     fn dir(&self, kind: &str, id: &str) -> Option<PathBuf> {
         let prefix = if kind == CONSENTS { "cons_" } else { "voice_" };
-        let digits = id.strip_prefix(prefix)?;
-        let ours = digits.len() == 32
-            && digits
-                .bytes()
-                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b));
-        ours.then(|| self.root.join(kind).join(id))
+        valid(prefix, id).then(|| self.root.join(kind).join(id))
     }
 
     /// Ids of the entries of `kind` in place, in no order.
@@ -339,8 +389,8 @@ impl Voices {
         read_record::<Voice>(&dir.join("voice.json")).filter(|v| v.id == id)
     }
 
-    /// Write `record` and `audio` under a staging name, audit `event`, then put the entry in
-    /// place. Nothing is left behind if any step fails.
+    /// Write `record` and `audio` under a staging name, put the entry in place, then audit
+    /// `event`. Nothing is left behind, in place or in the log, if any step fails.
     fn commit(
         &self,
         kind: &str,
@@ -354,7 +404,7 @@ impl Voices {
         } else {
             ("voice.json", "sample.wav")
         };
-        let staged = self.root.join(kind).join(format!("{STAGING}new-{id}"));
+        let staged = self.root.join(kind).join(format!("{}{id}", STAGED[0]));
         let written = (|| {
             DirBuilder::new().mode(0o700).create(&staged)?;
             write_wav(&staged.join(audio_name), audio)?;
@@ -362,19 +412,23 @@ impl Voices {
                 &staged.join(record_name),
                 &serde_json::to_vec(record).map_err(io::Error::other)?,
             )?;
-            self.try_audit(event)?;
             std::fs::rename(&staged, self.root.join(kind).join(id))
         })();
         if written.is_err() {
             let _ = std::fs::remove_dir_all(&staged);
+            return written;
         }
-        written
+        if let Err(e) = self.try_audit(event) {
+            let _ = self.remove(kind, id);
+            return Err(e);
+        }
+        Ok(())
     }
 
     /// Take the entry out of place, then remove it and everything in it.
     fn remove(&self, kind: &str, id: &str) -> io::Result<()> {
         let dir = self.dir(kind, id).expect("callers pass checked ids");
-        let gone = self.root.join(kind).join(format!("{STAGING}gone-{id}"));
+        let gone = self.root.join(kind).join(format!("{}{id}", STAGED[1]));
         std::fs::rename(&dir, &gone)?;
         std::fs::remove_dir_all(&gone)
     }
@@ -395,6 +449,7 @@ impl Voices {
             .append(true)
             .create(true)
             .mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW)
             .open(self.root.join(AUDIT))?
             .write_all(&line)
     }
@@ -440,9 +495,30 @@ impl Event {
     }
 }
 
-/// `prefix` and 32 random hex digits.
-fn new_id(prefix: &str) -> io::Result<String> {
-    Ok(format!("{prefix}{}", crate::worker::random_hex(16)?))
+/// A new id, `prefix` and 32 hex digits: the time in nanoseconds, after `last` even if the clock
+/// went back, then 16 random digits. With its time in seconds.
+fn new_id(prefix: &str, last: &mut u64) -> io::Result<(String, u64)> {
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_nanos() as u64);
+    *last = nanos.max(*last + 1);
+    let id = format!("{prefix}{:016x}{}", *last, crate::worker::random_hex(8)?);
+    Ok((id, *last / 1_000_000_000))
+}
+
+/// The creation time, in nanoseconds, in an id this store made.
+fn id_time(prefix: &str, id: &str) -> u64 {
+    u64::from_str_radix(&id[prefix.len()..prefix.len() + 16], 16).unwrap_or(0)
+}
+
+/// Whether `id` is exactly the shape this store makes: `prefix` and 32 lowercase hex digits.
+fn valid(prefix: &str, id: &str) -> bool {
+    id.strip_prefix(prefix).is_some_and(|digits| {
+        digits.len() == 32
+            && digits
+                .bytes()
+                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+    })
 }
 
 fn now() -> u64 {
@@ -627,6 +703,7 @@ mod tests {
             expected(c.clone(), 0o700),
             expected(format!("{c}/consent.json"), 0o600),
             expected(format!("{c}/recording.wav"), 0o600),
+            expected(LOCK.to_owned(), 0o600),
             expected(VOICES.to_owned(), 0o700),
             expected(v1.clone(), 0o700),
             expected(format!("{v1}/sample.wav"), 0o600),
@@ -659,6 +736,7 @@ mod tests {
             [
                 (AUDIT.to_owned(), 0o600),
                 (CONSENTS.to_owned(), 0o700),
+                (LOCK.to_owned(), 0o600),
                 (VOICES.to_owned(), 0o700),
             ]
         );
@@ -793,29 +871,109 @@ mod tests {
         assert_ne!(again.id, consent.id);
     }
 
+    /// A directory of its own for a test that opens and closes stores itself.
+    fn scratch(name: &str) -> PathBuf {
+        let root = std::env::temp_dir().join(format!("voxbridge-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        root
+    }
+
     #[test]
     fn an_interrupted_write_or_removal_is_swept_when_the_store_opens() {
-        let store = Store::new("voices-sweep");
-        for kind in [CONSENTS, VOICES] {
-            for left in [".new-voice_x", ".gone-cons_y"] {
-                let dir = store.root().join(kind).join(left);
+        let root = scratch("voices-sweep");
+        drop(Voices::open(&root).unwrap());
+        let id = |prefix: &str| format!("{prefix}{}", "0123456789abcdef".repeat(2));
+        let mut kept = Vec::new();
+        for (kind, prefix) in [(CONSENTS, "cons_"), (VOICES, "voice_")] {
+            for left in [
+                format!(".new-{}", id(prefix)),
+                format!(".gone-{}", id(prefix)),
+            ] {
+                let dir = root.join(kind).join(left);
                 std::fs::create_dir(&dir).unwrap();
                 std::fs::write(dir.join("sample.wav"), b"RIFF").unwrap();
             }
+            // Anything else is not the store's to remove: Finder's files, a repository, a
+            // staging name around an id of the other kind or of no kind.
+            std::fs::write(root.join(kind).join(".DS_Store"), b"x").unwrap();
+            std::fs::create_dir_all(root.join(kind).join(".git/objects")).unwrap();
+            for other in [".new-voice_x", ".gone-cons_y", ".new-"] {
+                std::fs::create_dir(root.join(kind).join(other)).unwrap();
+                kept.push(format!("{kind}/{other}"));
+            }
+            kept.extend([format!("{kind}/.DS_Store"), format!("{kind}/.git")]);
         }
         // A directory the operator made wider is narrowed again.
-        std::fs::set_permissions(store.root(), std::fs::Permissions::from_mode(0o755)).unwrap();
-        let reopened = Voices::open(store.root()).unwrap();
-        assert_eq!(
-            tree(reopened.root()),
-            [(CONSENTS.to_owned(), 0o700), (VOICES.to_owned(), 0o700)]
-        );
-        let mode = std::fs::metadata(store.root())
-            .unwrap()
-            .permissions()
-            .mode()
-            & 0o777;
+        std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let reopened = Voices::open(&root).unwrap();
+        let mut left: Vec<_> = [CONSENTS, VOICES]
+            .iter()
+            .flat_map(|kind| {
+                std::fs::read_dir(root.join(kind))
+                    .unwrap()
+                    .map(move |e| format!("{kind}/{}", e.unwrap().file_name().to_string_lossy()))
+            })
+            .collect();
+        left.sort();
+        kept.sort();
+        assert_eq!(left, kept);
+        let mode = std::fs::metadata(&root).unwrap().permissions().mode() & 0o777;
         assert_eq!(mode, 0o700);
+        drop(reopened);
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// Fails if two servers can work on one directory: the lock in each guards its own process.
+    #[test]
+    fn one_store_at_a_time_on_a_directory() {
+        let root = scratch("voices-two");
+        let first = Voices::open(&root).unwrap();
+        let second = Voices::open(&root).err().expect("a second store opened");
+        assert!(
+            second.to_string().contains("another VoxBridge server"),
+            "{second}"
+        );
+        assert!(second.to_string().contains(&root.display().to_string()));
+        drop(first);
+        drop(Voices::open(&root).unwrap());
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn a_data_directory_reached_through_a_symbolic_link_is_refused() {
+        let root = scratch("voices-real");
+        let link = scratch("voices-link");
+        std::fs::create_dir(&root).unwrap();
+        std::os::unix::fs::symlink(&root, &link).unwrap();
+        let refused = Voices::open(&link).err().expect("opened through a link");
+        assert!(refused.to_string().contains("symbolic link"), "{refused}");
+        std::fs::remove_file(&link).unwrap();
+        // So is an audit log that is a link: it is never followed.
+        std::os::unix::fs::symlink("/dev/null", root.join(AUDIT)).unwrap();
+        let store = Voices::open(&root).unwrap();
+        assert!(store.create_consent("Asha", "en", &audio()).is_err());
+        assert!(store.consents().unwrap().is_empty());
+        drop(store);
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// Fails if entries made within one second come back in any order but their own.
+    #[test]
+    fn entries_list_in_the_order_they_were_made() {
+        let store = Store::new("voices-order");
+        let made: Vec<_> = (0..20)
+            .map(|_| store.create_consent("x", "en", &audio()).unwrap().id)
+            .collect();
+        let listed: Vec<_> = store
+            .consents()
+            .unwrap()
+            .into_iter()
+            .map(|c| c.id)
+            .collect();
+        assert_eq!(listed, made);
+        let mut sorted = made.clone();
+        sorted.sort();
+        assert_eq!(sorted, made, "ids do not sort in creation order");
     }
 
     #[test]

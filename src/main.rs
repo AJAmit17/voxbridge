@@ -78,6 +78,25 @@ async fn main() -> anyhow::Result<()> {
         Voices::open(&data_dir)
             .with_context(|| format!("opening the voice store in {}", data_dir.display()))?,
     );
+    // Deleting a consent must delete the recording: keep the store out of Time Machine's backups.
+    // Its local snapshots of the whole volume still hold what was there when each was taken.
+    #[cfg(target_os = "macos")]
+    match std::process::Command::new("tmutil")
+        .arg("addexclusion")
+        .arg(&data_dir)
+        .output()
+    {
+        Ok(out) if out.status.success() => {}
+        Ok(out) => eprintln!(
+            "could not exclude {} from Time Machine: {}",
+            data_dir.display(),
+            String::from_utf8_lossy(&out.stderr).trim()
+        ),
+        Err(e) => eprintln!(
+            "could not exclude {} from Time Machine: {e}",
+            data_dir.display()
+        ),
+    }
 
     let listener = tokio::net::TcpListener::bind(bind).await?;
     let access = gateway::Access {
