@@ -9,11 +9,8 @@ use std::time::{Duration, Instant};
 
 use crate::INPUT_SAMPLE_RATE;
 
-/// Longest audio accepted: 30 minutes, about 115 MB of decoded samples.
-const MAX_SAMPLES: usize = 30 * 60 * INPUT_SAMPLE_RATE as usize;
-
-/// Shortest audio accepted: 0.1 s. Less is a client mistake, not a transcription.
-const MIN_SAMPLES: usize = INPUT_SAMPLE_RATE as usize / 10;
+/// Longest audio accepted: 30 minutes, about 115 MB of decoded samples at 16 kHz.
+const MAX_SECONDS: usize = 30 * 60;
 
 /// A decode that runs longer than this is ended. Decoding the largest upload takes a few
 /// seconds; a stalled or adversarial file must not hold a process open.
@@ -57,24 +54,41 @@ impl std::error::Error for AudioError {}
 /// Decode any audio file to 16 kHz mono `f32` samples. Blocks: it may run a subprocess,
 /// which is ended as soon as `cancel` is set.
 pub fn decode(file: &[u8], cancel: &AtomicBool) -> Result<Vec<f32>, AudioError> {
-    let samples = match read_wav_16k_mono(file) {
+    decode_at(file, INPUT_SAMPLE_RATE, cancel)
+}
+
+/// As [`decode`], to mono at `sample_rate`. Shorter than 0.1 s or longer than 30 minutes is an
+/// error.
+pub fn decode_at(
+    file: &[u8],
+    sample_rate: u32,
+    cancel: &AtomicBool,
+) -> Result<Vec<f32>, AudioError> {
+    let max_samples = MAX_SECONDS * sample_rate as usize;
+    let samples = match read_wav_mono(file, sample_rate) {
         Some(samples) => samples,
-        None => run_decoder(ffmpeg_command(), file, cancel, DECODE_TIMEOUT)?,
+        None => run_decoder(
+            ffmpeg_command(sample_rate),
+            file,
+            cancel,
+            DECODE_TIMEOUT,
+            max_samples,
+        )?,
     };
-    if samples.len() < MIN_SAMPLES {
+    if samples.len() < sample_rate as usize / 10 {
         return Err(AudioError::TooShort);
     }
-    if samples.len() > MAX_SAMPLES {
+    if samples.len() > max_samples {
         return Err(AudioError::TooLong);
     }
     Ok(samples)
 }
 
-/// `None` unless `file` is a WAV that is already 16 kHz mono.
-fn read_wav_16k_mono(file: &[u8]) -> Option<Vec<f32>> {
+/// `None` unless `file` is a WAV that is already mono at `sample_rate`.
+fn read_wav_mono(file: &[u8], sample_rate: u32) -> Option<Vec<f32>> {
     let reader = hound::WavReader::new(Cursor::new(file)).ok()?;
     let spec = reader.spec();
-    if (spec.sample_rate, spec.channels) != (INPUT_SAMPLE_RATE, 1) {
+    if (spec.sample_rate, spec.channels) != (sample_rate, 1) {
         return None;
     }
     match spec.sample_format {
@@ -93,7 +107,7 @@ fn read_wav_16k_mono(file: &[u8]) -> Option<Vec<f32>> {
 // Simplification: one ffmpeg process per request, fed through a pipe. Pipes also mean an
 // MP4/M4A whose index sits at the end of the file cannot be read. Replace with an
 // in-process decoder when per-request process start-up shows up in latency measurements.
-fn ffmpeg_command() -> Command {
+fn ffmpeg_command(sample_rate: u32) -> Command {
     let mut command = Command::new("ffmpeg");
     command
         .args(["-nostdin", "-hide_banner", "-loglevel", "error"])
@@ -102,7 +116,7 @@ fn ffmpeg_command() -> Command {
         .args(["-protocol_whitelist", "pipe"])
         .args(["-i", "pipe:0"])
         .args(["-f", "f32le", "-ac", "1", "-ar"])
-        .arg(INPUT_SAMPLE_RATE.to_string())
+        .arg(sample_rate.to_string())
         .arg("pipe:1");
     command
 }
@@ -195,6 +209,7 @@ fn run_decoder(
     file: &[u8],
     cancel: &AtomicBool,
     timeout: Duration,
+    max_samples: usize,
 ) -> Result<Vec<f32>, AudioError> {
     let mut child = command
         .stdin(Stdio::piped())
@@ -215,7 +230,7 @@ fn run_decoder(
         scope.spawn(move || {
             let _ = stdin.write_all(file);
         });
-        let samples = scope.spawn(move || read_samples(stdout, MAX_SAMPLES));
+        let samples = scope.spawn(move || read_samples(stdout, max_samples));
         let messages = scope.spawn(move || {
             let mut kept = Vec::new();
             let _ = (&mut stderr).take(STDERR_KEPT).read_to_end(&mut kept);
@@ -339,7 +354,7 @@ mod tests {
     #[test]
     fn reads_16k_mono_wav_directly() {
         let file = tone(16_000);
-        assert!(read_wav_16k_mono(&file).is_some());
+        assert!(read_wav_mono(&file, 16_000).is_some());
         let samples = decode(&file, &not_cancelled()).unwrap();
         assert_eq!(samples.len(), 16_000);
         assert!((rms(&samples) - 0.354).abs() < 0.01);
@@ -349,7 +364,7 @@ mod tests {
     fn resamples_44k_wav_through_ffmpeg() {
         let file = tone(44_100);
         assert!(
-            read_wav_16k_mono(&file).is_none(),
+            read_wav_mono(&file, 16_000).is_none(),
             "must take the ffmpeg path"
         );
         let samples = decode(&file, &not_cancelled()).unwrap();
@@ -539,7 +554,7 @@ mod tests {
     fn the_shipped_command_allows_only_pipes() {
         let sdp = "v=0\no=- 0 0 IN IP4 127.0.0.1\ns=x\nc=IN IP4 127.0.0.1\nt=0 0\n\
                    m=audio 47999 RTP/AVP 0\n";
-        let mut child = ffmpeg_command()
+        let mut child = ffmpeg_command(INPUT_SAMPLE_RATE)
             .stdin(Stdio::piped())
             .stdout(Stdio::null())
             .stderr(Stdio::piped())
@@ -584,7 +599,8 @@ mod tests {
         let pid_file =
             std::env::temp_dir().join(format!("voxbridge-{name}-{}", std::process::id()));
         let started = Instant::now();
-        let err = run_decoder(hanging_decoder(&pid_file), b"", cancel, timeout).unwrap_err();
+        let err =
+            run_decoder(hanging_decoder(&pid_file), b"", cancel, timeout, 16_000).unwrap_err();
         assert!(
             started.elapsed() < Duration::from_secs(5),
             "{:?}",
