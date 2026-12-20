@@ -1386,7 +1386,7 @@ const CONVERSATION_EVENTS: &[&str] = &[
 /// 24 kHz to 16 kHz, streaming: each output sample is a windowed-sinc interpolation of the input
 /// at its exact position (1.5 input samples apart), low-passed below the new Nyquist frequency so
 /// that 8 to 12 kHz does not fold back into speech.
-struct Resampler {
+pub(crate) struct Resampler {
     /// Input not yet used up, starting with `TAPS` samples of history.
     input: Vec<f32>,
     /// Where the next output sample sits, in half input samples from `input[0]`.
@@ -1426,14 +1426,14 @@ static KERNELS: std::sync::LazyLock<[[f32; 2 * TAPS]; 2]> = std::sync::LazyLock:
 });
 
 impl Resampler {
-    fn new() -> Self {
+    pub(crate) fn new() -> Self {
         Self {
             input: vec![0.0; TAPS],
             position: 2 * TAPS,
         }
     }
 
-    fn push(&mut self, samples: &[f32], out: &mut Vec<f32>) {
+    pub(crate) fn push(&mut self, samples: &[f32], out: &mut Vec<f32>) {
         self.input.extend_from_slice(samples);
         loop {
             let centre = self.position / 2;

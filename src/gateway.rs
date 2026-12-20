@@ -29,6 +29,7 @@ use crate::manager::{InUse, ModelManager, UseError};
 use crate::realtime;
 use crate::registry::{Manifest, Task};
 use crate::supervisor::StartError;
+use crate::vad::{Detector, FRAME};
 use crate::voices::{self, Refusal, Voices};
 
 /// OpenAI's own upload limit for transcription.
@@ -70,7 +71,39 @@ const CONSENT_SECONDS: (f64, f64) = (1.0, 60.0);
 /// Quieter than this throughout (-60 dBFS RMS) is no recording of anyone.
 const SILENCE_RMS: f32 = 0.001;
 
+/// Speech the voice activity detector must find in a consent recording and in a voice sample, in
+/// seconds: a consent statement is several seconds of speech, and OpenAI asks a sample for five.
+/// A tone, noise or silence holds none.
+const CONSENT_SPEECH_SECONDS: f64 = 1.0;
+const SAMPLE_SPEECH_SECONDS: f64 = 2.0;
+
+/// A 32 ms frame is speech at this probability or above: live sessions' default threshold.
+const SPEECH_PROBABILITY: f32 = 0.5;
+
+/// Makes a fresh voice activity detector: Silero, as live sessions load it, in the server; a
+/// stand-in in tests.
+pub type Detectors = Arc<
+    dyn Fn() -> futures_util::future::BoxFuture<'static, anyhow::Result<Box<dyn Detector>>>
+        + Send
+        + Sync,
+>;
+
 pub fn router(models: Arc<ModelManager>, voices: Arc<Voices>, access: Access) -> Router {
+    let engines = models.clone();
+    let detectors: Detectors = Arc::new(move || {
+        let engines = engines.clone();
+        Box::pin(async move { realtime::Engines::detector(&*engines).await })
+    });
+    router_with(models, voices, detectors, access)
+}
+
+/// As [`router`], with the voice activity detector given.
+fn router_with(
+    models: Arc<ModelManager>,
+    voices: Arc<Voices>,
+    detectors: Detectors,
+    access: Access,
+) -> Router {
     let recordings = DefaultBodyLimit::max(MAX_RECORDING_BYTES + 64 * 1024);
     let api = Router::new()
         .route("/health", get(|| async { Json(json!({"status": "ok"})) }))
@@ -95,6 +128,7 @@ pub fn router(models: Arc<ModelManager>, voices: Arc<Voices>, access: Access) ->
         )
         .layer(DefaultBodyLimit::max(MAX_UPLOAD_BYTES))
         .layer(Extension(voices))
+        .layer(Extension(detectors))
         .with_state(models.clone())
         .merge(realtime::router(models, realtime::Limits::default()));
     guard(api, access)
@@ -322,6 +356,51 @@ async fn recording(
     Ok(samples)
 }
 
+/// `samples`, if the voice activity detector finds at least `least` seconds of speech in them.
+/// This is all VoxBridge checks of a recording's content: not what is said, nor who says it.
+async fn speech(
+    detectors: &Detectors,
+    samples: Vec<f32>,
+    field: &'static str,
+    least: f64,
+) -> Result<Vec<f32>, ApiError> {
+    let mut detector = detectors().await.map_err(|e| ApiError {
+        status: StatusCode::SERVICE_UNAVAILABLE,
+        message: format!(
+            "consents and voices are refused here: confirming that `{field}` holds speech needs \
+             a voice activity detector, and none could be loaded: {e:#}"
+        ),
+        param: None,
+        code: None,
+        retry_after: false,
+    })?;
+    let (samples, frames) = blocking(move || {
+        let mut resampled = Vec::with_capacity(samples.len() * 2 / 3 + 1);
+        let mut resampler = realtime::Resampler::new();
+        resampler.push(&samples, &mut resampled);
+        let mut frames = 0;
+        for frame in resampled.as_chunks::<FRAME>().0 {
+            let probability = detector
+                .speech_probability(frame)
+                .map_err(ApiError::internal)?;
+            frames += usize::from(probability >= SPEECH_PROBABILITY);
+        }
+        Ok((samples, frames))
+    })
+    .await?;
+    let found = (frames * FRAME) as f64 / f64::from(crate::INPUT_SAMPLE_RATE);
+    if found < least {
+        return Err(ApiError::invalid(
+            field,
+            format!(
+                "`{field}` holds {found:.1} seconds of speech; it needs at least {least}: a \
+                 recording of the speaker talking"
+            ),
+        ));
+    }
+    Ok(samples)
+}
+
 /// A label: present, not blank, at most [`voices::MAX_NAME_CHARS`].
 fn label(name: Option<String>) -> Result<String, ApiError> {
     let name = name.filter(|n| !n.trim().is_empty());
@@ -353,6 +432,7 @@ fn full(kind: &str) -> ApiError {
 /// check what it says.
 async fn create_consent(
     Extension(voices): Extension<Arc<Voices>>,
+    Extension(detectors): Extension<Detectors>,
     mut multipart: Multipart,
 ) -> Result<Json<Value>, ApiError> {
     let (mut name, mut language, mut file) = (None, None, None);
@@ -379,6 +459,7 @@ async fn create_consent(
         ));
     }
     let samples = recording(file, "recording", CONSENT_SECONDS).await?;
+    let samples = speech(&detectors, samples, "recording", CONSENT_SPEECH_SECONDS).await?;
     let consent = blocking(move || {
         voices
             .create_consent(&name, &language, &samples)
@@ -500,6 +581,7 @@ async fn delete_consent(
 /// let a model follow the sample more closely; one needs the other.
 async fn create_voice(
     Extension(voices): Extension<Arc<Voices>>,
+    Extension(detectors): Extension<Detectors>,
     mut multipart: Multipart,
 ) -> Result<Json<Value>, ApiError> {
     let (mut name, mut consent, mut file) = (None, None, None);
@@ -563,6 +645,7 @@ async fn create_voice(
         }
     };
     let samples = recording(file, "audio_sample", SAMPLE_SECONDS).await?;
+    let samples = speech(&detectors, samples, "audio_sample", SAMPLE_SPEECH_SECONDS).await?;
     let voice = blocking(move || {
         let transcript = transcript.as_ref().map(|(t, l)| (t.as_str(), l.as_str()));
         voices
@@ -1372,6 +1455,15 @@ mod tests {
 
     /// Serve stand-in models on a free port, with a voice store in `data`; returns the base URL.
     async fn serve(models: Arc<ModelManager>, data: &std::path::Path) -> String {
+        let detectors: Detectors = Arc::new(|| Box::pin(async { Ok(Box::new(Loudness) as _) }));
+        serve_with(models, data, detectors).await
+    }
+
+    async fn serve_with(
+        models: Arc<ModelManager>,
+        data: &std::path::Path,
+        detectors: Detectors,
+    ) -> String {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let bound = listener.local_addr().unwrap();
         let access = Access {
@@ -1379,8 +1471,20 @@ mod tests {
             origins: vec![ALLOWED.to_owned()],
         };
         let voices = Arc::new(Voices::open(data).unwrap());
-        tokio::spawn(async move { axum::serve(listener, router(models, voices, access)).await });
+        let app = router_with(models, voices, detectors, access);
+        tokio::spawn(async move { axum::serve(listener, app).await });
         format!("http://{bound}")
+    }
+
+    /// Speech, for the voice store's check, is any frame louder than -40 dBFS RMS. Silero itself
+    /// (which tells a tone or noise from speech) runs in the contract test.
+    struct Loudness;
+
+    impl Detector for Loudness {
+        fn speech_probability(&mut self, frame: &[f32; FRAME]) -> anyhow::Result<f32> {
+            let power = frame.iter().map(|s| s * s).sum::<f32>() / FRAME as f32;
+            Ok(if power.sqrt() > 0.01 { 0.97 } else { 0.02 })
+        }
     }
 
     /// A server for stand-in models `(id, footprint_mb, stand-in arguments)`, budget 100 MB.
@@ -2519,6 +2623,75 @@ mod tests {
         assert!(files(&standins.dir.join("data")).is_empty());
         assert!(!standins.events("tone").contains("reference ["));
         models.shutdown().await;
+    }
+
+    /// Fails if a recording without enough speech, as the detector finds it, is kept as a consent
+    /// or a voice sample, or if either is made when no detector can be loaded.
+    #[tokio::test]
+    async fn consents_and_samples_must_hold_speech() {
+        let (standins, models, base) =
+            server_with("gateway-speech", &[("tone", 10, &[])], CLONES).await;
+        let data = standins.dir.join("data");
+        // Above the silence floor, below the stand-in detector's speech.
+        let quiet = recording(3.0, 0.005);
+        let fields = [
+            ("name", &b"Asha"[..], false),
+            ("language", &b"en"[..], false),
+            ("recording", &quiet[..], true),
+        ];
+        let response = upload(&base, "/v1/audio/voice_consents", &fields).await;
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        let body: Value = response.json().await.unwrap();
+        assert_eq!(body["error"]["param"], "recording");
+        assert!(
+            body["error"]["message"]
+                .as_str()
+                .unwrap()
+                .contains("0.0 seconds of speech"),
+            "{body}"
+        );
+        let consent = new_consent(&base).await;
+        // 1.5 s of speech in a 4 s sample: a sample needs two.
+        let mut half = recording(1.5, 0.3);
+        let quiet = recording(2.5, 0.005);
+        half.extend_from_slice(&quiet[44..]);
+        let length = (half.len() - 44) as u32;
+        half[40..44].copy_from_slice(&length.to_le_bytes());
+        let fields = [
+            ("name", &b"Asha"[..], false),
+            ("consent", consent.as_bytes(), false),
+            ("audio_sample", &half[..], true),
+        ];
+        let response = upload(&base, "/v1/audio/voices", &fields).await;
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        let body: Value = response.json().await.unwrap();
+        assert_eq!(body["error"]["param"], "audio_sample", "{body}");
+        let message = body["error"]["message"].as_str().unwrap();
+        assert!(message.contains("1.5 seconds of speech"), "{body}");
+        assert_eq!(files(&data.join("voices")), Vec::<String>::new());
+        models.shutdown().await;
+
+        // No detector: nothing is made unchecked.
+        let other = standins.dir.join("data-undetected");
+        let detectors: Detectors =
+            Arc::new(|| Box::pin(async { Err(anyhow!("no detector here")) }));
+        let base = serve_with(models.clone(), &other, detectors).await;
+        let fields = [
+            ("name", &b"Asha"[..], false),
+            ("language", &b"en"[..], false),
+            ("recording", &recording(2.0, 0.3)[..], true),
+        ];
+        let response = upload(&base, "/v1/audio/voice_consents", &fields).await;
+        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+        let body: Value = response.json().await.unwrap();
+        assert!(
+            body["error"]["message"]
+                .as_str()
+                .unwrap()
+                .contains("no detector here"),
+            "{body}"
+        );
+        assert_eq!(files(&other), Vec::<String>::new());
     }
 
     /// Fails if a consent deleted while a request waits for the model's turn can still be cloned

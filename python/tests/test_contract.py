@@ -28,6 +28,7 @@ import json
 import math
 import os
 import platform
+import random
 import secrets
 import signal
 import socket
@@ -103,10 +104,14 @@ def standin_server(
 
 
 def standin_models(tmp_path_factory: pytest.TempPathFactory) -> Path:
-    """A models directory whose one model is the stand-in worker, which writes its process ids
-    and its child's to `standin.pids` beside the directory."""
+    """A models directory whose one speech model is the stand-in worker, which writes its process
+    ids and its child's to `standin.pids` beside the directory; and Silero, which the voice store
+    checks recordings with."""
     models = tmp_path_factory.mktemp("standin") / "models"
     models.mkdir()
+    (models / "silero-vad.toml").write_bytes(
+        (REPO / "models/silero-vad.toml").read_bytes()
+    )
     here = {
         ("darwin", "arm64"): "macos-arm64",
         ("linux", "x86_64"): "linux-x86_64",
@@ -868,31 +873,67 @@ THOMA_SAMPLE_TEXT = (
 THOMA_CONSENT_TEXT = "I am the owner of this voice, and I consent to it being used to create a synthetic voice."
 
 
-def tone_wav(seconds: float) -> bytes:
-    """`seconds` of a 220 Hz tone, 16 kHz 16-bit mono WAV: a recording with no one in it."""
+THOMA_CONSENT = ("consent.wav", (FIXTURES / "thoma_consent.wav").read_bytes())
+THOMA_SAMPLE = ("sample.wav", (FIXTURES / "thoma_sample.wav").read_bytes())
+
+
+def wav16k(samples: list[float]) -> bytes:
+    """`samples` (-1 to 1) as 16 kHz 16-bit mono WAV."""
     buffer = io.BytesIO()
     with wave.open(buffer, "wb") as w:
         w.setnchannels(1)
         w.setsampwidth(2)
         w.setframerate(16_000)
-        w.writeframes(
-            array.array(
-                "h",
-                (
-                    int(8000 * math.sin(2 * math.pi * 220 * i / 16_000))
-                    for i in range(int(seconds * 16_000))
-                ),
-            ).tobytes()
-        )
+        w.writeframes(array.array("h", (int(32767 * s) for s in samples)).tobytes())
     return buffer.getvalue()
+
+
+def no_one(kind: str, seconds: float) -> bytes:
+    """`seconds` of a recording with no one speaking in it."""
+    n = int(seconds * 16_000)
+    noise = random.Random(7)
+    return wav16k(
+        {
+            "tone": [0.25 * math.sin(2 * math.pi * 220 * i / 16_000) for i in range(n)],
+            "chord": [
+                0.12
+                * sum(math.sin(2 * math.pi * f * i / 16_000) for f in (220, 277, 330))
+                for i in range(n)
+            ],
+            "noise": [noise.uniform(-0.3, 0.3) for _ in range(n)],
+            "hiss": [noise.uniform(-0.005, 0.005) for _ in range(n)],
+            "silence": [0.0] * n,
+        }[kind]
+    )
+
+
+@pytest.mark.parametrize("kind", ["tone", "chord", "noise", "hiss", "silence"])
+def test_a_recording_with_no_one_speaking_is_never_kept(
+    standin_client: openai.OpenAI, standin_server: str, kind: str
+) -> None:
+    """Silero, as live sessions load it, must find speech in a consent and in a sample."""
+    consents = standin_client.audio.voice_consents
+    before = {c.id for c in consents.list()}
+    refusal = "is silent" if kind == "silence" else "seconds of speech"
+    with pytest.raises(openai.BadRequestError, match=refusal):
+        consents.create(name="x", language="en", recording=("c.wav", no_one(kind, 6)))
+    consent = consents.create(name="x", language="en", recording=THOMA_CONSENT)
+    try:
+        with pytest.raises(openai.BadRequestError, match=refusal):
+            standin_client.audio.voices.create(
+                name="x", consent=consent.id, audio_sample=("s.wav", no_one(kind, 6))
+            )
+        voices = get_json(f"{standin_server}/v1/audio/voices?model={STANDIN}")["data"]
+        assert not [v for v in voices if v["object"] == "audio.voice"]
+    finally:
+        consents.delete(consent.id)
+    assert {c.id for c in consents.list()} == before
 
 
 def test_voice_consents_through_the_client(standin_client: openai.OpenAI) -> None:
     consents = standin_client.audio.voice_consents
     made = [
-        consents.create(
-            name=f"Speaker {i}", language="en-IN", recording=("c.wav", tone_wav(2))
-        )
+        consents.create(name=f"Speaker {i}", language="en-IN", recording=THOMA_CONSENT)
         for i in range(3)
     ]
     first = made[0]
@@ -916,13 +957,13 @@ def test_a_stored_voice_through_the_client(
     standin_client: openai.OpenAI, standin_server: str
 ) -> None:
     consent = standin_client.audio.voice_consents.create(
-        name="Speaker", language="en", recording=("c.wav", tone_wav(2))
+        name="Speaker", language="en", recording=THOMA_CONSENT
     )
     voice = standin_client.audio.voices.create(
         name="Speaker",
         consent=consent.id,
-        audio_sample=("s.wav", tone_wav(4)),
-        extra_body={"transcript": "A tone.", "language": "en"},
+        audio_sample=THOMA_SAMPLE,
+        extra_body={"transcript": THOMA_SAMPLE_TEXT, "language": "en"},
     )
     assert (voice.object, voice.type, voice.name) == (
         "audio.voice",
@@ -955,7 +996,7 @@ def test_cloning_needs_a_stored_voice_and_its_consent(
         )
     with pytest.raises(openai.BadRequestError, match="consent"):
         standin_client.audio.voices.create(
-            name="x", consent="cons_" + "0" * 32, audio_sample=("s.wav", tone_wav(4))
+            name="x", consent="cons_" + "0" * 32, audio_sample=THOMA_SAMPLE
         )
     # Voices from a description are not something VoxBridge makes.
     with pytest.raises(openai.BadRequestError, match="type"):
