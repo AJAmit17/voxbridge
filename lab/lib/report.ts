@@ -235,8 +235,11 @@ export function ttsDataKey(row: TtsRow): string {
   return [row.text_source, row.round_trip_model].join("|");
 }
 
-/** Whether a report was marked by its writer as illustrative rather than measured. */
+/**
+ * Whether a report was marked by its writer as illustrative rather than measured. The benchmark
+ * tool marks its sample with a non-empty `sample` string saying so.
+ */
 export function markedAsSample(raw: unknown): boolean {
   const r = obj(raw);
-  return r.sample === true || r.illustrative === true;
+  return r.sample === true || (typeof r.sample === "string" && r.sample.trim() !== "") || r.illustrative === true;
 }
