@@ -107,6 +107,32 @@ fn ffmpeg_command() -> Command {
     command
 }
 
+/// An ffmpeg command that encodes 16-bit little-endian mono PCM at `sample_rate`, read from its
+/// standard input, to `format` (`mp3`, `opus`, `aac` or `flac`) on its standard output, writing
+/// each packet as soon as it is encoded. `None` for any other format. Like decoding, it may open
+/// nothing but its own pipes; the caller bounds its run time and kills and reaps it.
+pub fn encoder_command(format: &str, sample_rate: u32) -> Option<Command> {
+    let (codec, container): (&[&str], &str) = match format {
+        "mp3" => (&["-c:a", "libmp3lame", "-b:a", "64k"], "mp3"),
+        // Ogg Opus, as OpenAI sends it. Pages are cut every 20 ms rather than every second, so
+        // the audio streams.
+        "opus" => (&["-c:a", "libopus", "-page_duration", "20000"], "ogg"),
+        "aac" => (&["-c:a", "aac", "-b:a", "64k"], "adts"),
+        "flac" => (&["-c:a", "flac"], "flac"),
+        _ => return None,
+    };
+    let mut command = Command::new("ffmpeg");
+    command
+        .args(["-nostdin", "-hide_banner", "-loglevel", "error"])
+        .args(["-protocol_whitelist", "pipe"])
+        .args(["-f", "s16le", "-ac", "1", "-ar"])
+        .arg(sample_rate.to_string())
+        .args(["-i", "pipe:0"])
+        .args(codec)
+        .args(["-flush_packets", "1", "-f", container, "pipe:1"]);
+    Some(command)
+}
+
 /// A WAV header for 16-bit mono PCM of unknown length, sent before audio that is still being
 /// generated. Both sizes are the maximum, as streaming WAV writers do; readers take the data
 /// up to the end of the stream.
@@ -332,6 +358,47 @@ mod tests {
             samples.len()
         );
         assert!((rms(&samples) - 0.354).abs() < 0.02, "{}", rms(&samples));
+    }
+
+    /// Each encoded speech format decodes back to the second of audio it was given.
+    #[test]
+    fn every_encoded_format_decodes_to_its_full_length() {
+        let pcm: Vec<u8> = (0..24_000)
+            .flat_map(|i| {
+                let t = i as f32 / 24_000.0;
+                (((2.0 * std::f32::consts::PI * 440.0 * t).sin() * 0.5 * 32767.0) as i16)
+                    .to_le_bytes()
+            })
+            .collect();
+        for format in ["mp3", "opus", "aac", "flac"] {
+            let mut child = encoder_command(format, 24_000)
+                .unwrap()
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::null())
+                .spawn()
+                .unwrap();
+            let mut stdin = child.stdin.take().unwrap();
+            let pcm = pcm.clone();
+            let feeder = std::thread::spawn(move || stdin.write_all(&pcm));
+            let encoded = child.wait_with_output().unwrap();
+            feeder.join().unwrap().unwrap();
+            assert!(encoded.status.success(), "{format}");
+            let samples = decode(&encoded.stdout, &not_cancelled()).unwrap();
+            // Codecs pad the start and end by up to a few frames: mp3 and ADTS AAC, whose streams
+            // carry no header saying how much to trim, by about 0.06 s.
+            assert!(
+                (15_800..=17_200).contains(&samples.len()),
+                "{format}: {}",
+                samples.len()
+            );
+            assert!(
+                (rms(&samples) - 0.354).abs() < 0.03,
+                "{format}: {}",
+                rms(&samples)
+            );
+        }
+        assert!(encoder_command("wav", 24_000).is_none());
     }
 
     #[test]

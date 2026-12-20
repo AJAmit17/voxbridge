@@ -1,8 +1,11 @@
 //! The HTTP API: OpenAI-compatible audio endpoints plus VoxBridge's registry listing.
 
+use std::process::Stdio;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
 
+use anyhow::{Context, anyhow, bail};
 use axum::body::{Body, Bytes};
 use axum::extract::multipart::MultipartError;
 use axum::extract::rejection::JsonRejection;
@@ -14,10 +17,12 @@ use axum::{Json, Router};
 use futures_util::StreamExt;
 use serde::Deserialize;
 use serde_json::{Value, json};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::sync::mpsc;
 
-use crate::adapter::Speech;
+use crate::adapter::{Speech, SpeechError};
 use crate::audio::{self, AudioError};
-use crate::manager::{ModelManager, UseError};
+use crate::manager::{InUse, ModelManager, UseError};
 use crate::registry::{Manifest, Task};
 use crate::supervisor::StartError;
 
@@ -26,6 +31,19 @@ const MAX_UPLOAD_BYTES: usize = 25 * 1024 * 1024;
 
 /// OpenAI's own limit on the text of one speech request, in characters.
 const MAX_SPEECH_CHARS: usize = 4096;
+
+/// A speech request is a small JSON object: 4096 characters fit even when every one is escaped.
+const MAX_SPEECH_BODY_BYTES: usize = 64 * 1024;
+
+/// A client that accepts no audio for this long is given up on, and its model freed.
+const CLIENT_STALL: Duration = Duration::from_secs(if cfg!(test) { 1 } else { 30 });
+
+/// The longest one synthesis may stream. Maya 2's longest output for the longest input is about
+/// 22 minutes, generated at about real time; a client playing it as it arrives reads that slowly.
+const SYNTHESIS_CAP: Duration = Duration::from_secs(if cfg!(test) { 6 } else { 30 * 60 });
+
+/// How much of an encoder's stderr is kept for the log; the rest is read and dropped.
+const STDERR_KEPT: u64 = 4096;
 
 /// Seconds a client told to try again should wait.
 const RETRY_AFTER_S: u64 = 10;
@@ -36,7 +54,10 @@ pub fn router(models: Arc<ModelManager>) -> Router {
         .route("/v1/audio/models", get(list_models))
         .route("/v1/audio/voices", get(list_voices))
         .route("/v1/audio/transcriptions", post(transcribe))
-        .route("/v1/audio/speech", post(speak))
+        .route(
+            "/v1/audio/speech",
+            post(speak).layer(DefaultBodyLimit::max(MAX_SPEECH_BODY_BYTES)),
+        )
         .layer(DefaultBodyLimit::max(MAX_UPLOAD_BYTES))
         .with_state(models)
 }
@@ -154,9 +175,40 @@ enum Voice {
     Id { id: String },
 }
 
+#[derive(Clone, Copy, PartialEq)]
 enum SpeechFormat {
+    Mp3,
+    Opus,
+    Aac,
+    Flac,
     Wav,
     Pcm,
+}
+
+impl SpeechFormat {
+    fn parse(name: &str) -> Option<Self> {
+        Some(match name {
+            "mp3" => Self::Mp3,
+            "opus" => Self::Opus,
+            "aac" => Self::Aac,
+            "flac" => Self::Flac,
+            "wav" => Self::Wav,
+            "pcm" => Self::Pcm,
+            _ => return None,
+        })
+    }
+
+    /// As OpenAI labels each.
+    fn content_type(self) -> &'static str {
+        match self {
+            Self::Mp3 => "audio/mpeg",
+            Self::Opus => "audio/opus",
+            Self::Aac => "audio/aac",
+            Self::Flac => "audio/flac",
+            Self::Wav => "audio/wav",
+            Self::Pcm => "audio/pcm",
+        }
+    }
 }
 
 /// Validate everything first, so a bad request never starts a worker; then stream the audio as
@@ -202,28 +254,55 @@ async fn speak(
             format!("model `{id}` speaks at speed 1.0 only"),
         ));
     }
-    let format = match body.response_format.as_deref().unwrap_or("wav") {
-        "wav" => SpeechFormat::Wav,
-        "pcm" => SpeechFormat::Pcm,
-        other => {
-            return Err(ApiError::invalid(
-                "response_format",
-                format!("response_format `{other}` is not supported; use wav or pcm"),
-            ));
-        }
-    };
+    // OpenAI's default.
+    let format_name = body.response_format.as_deref().unwrap_or("mp3");
+    let format = SpeechFormat::parse(format_name).ok_or_else(|| {
+        ApiError::invalid(
+            "response_format",
+            format!(
+                "response_format `{format_name}` is not supported; use mp3, opus, aac, flac, \
+                 wav or pcm"
+            ),
+        )
+    })?;
     if body.instructions.as_deref().is_some_and(|i| !i.is_empty()) {
         return Err(ApiError::invalid(
             "instructions",
             format!("model `{id}` does not take instructions"),
         ));
     }
-    if body.stream_format.as_deref().is_some_and(|f| f != "audio") {
-        return Err(ApiError::invalid(
-            "stream_format",
-            "only stream_format `audio` is supported",
-        ));
-    }
+    let sse = match body.stream_format.as_deref() {
+        None | Some("audio") => false,
+        Some("sse") => true,
+        Some(other) => {
+            return Err(ApiError::invalid(
+                "stream_format",
+                format!("stream_format `{other}` is not supported; use audio or sse"),
+            ));
+        }
+    };
+    // Started before any worker, so a server without ffmpeg says so first. Killed on drop.
+    let encoder = match audio::encoder_command(format_name, crate::SPEECH_SAMPLE_RATE) {
+        Some(command) => Some(
+            tokio::process::Command::from(command)
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .kill_on_drop(true)
+                .spawn()
+                .map_err(|e| match e.kind() {
+                    std::io::ErrorKind::NotFound => ApiError::invalid(
+                        "response_format",
+                        format!(
+                            "response_format `{format_name}` needs ffmpeg, which is not \
+                             installed on the server; use wav or pcm"
+                        ),
+                    ),
+                    _ => ApiError::internal(format!("starting the encoder: {e}")),
+                })?,
+        ),
+        None => None,
+    };
 
     let (worker, in_use) = models
         .text_to_speech(id)
@@ -235,28 +314,201 @@ async fn speak(
         voice,
         language: body.language.as_deref(),
     };
-    let response = worker.speech(&speech).await.map_err(ApiError::internal)?;
+    let response = worker.speech(&speech).await.map_err(|e| match e {
+        SpeechError::Rejected(message) => ApiError::invalid("input", message),
+        SpeechError::Failed(e) => ApiError::internal(e),
+    })?;
 
-    let (content_type, header) = match format {
-        SpeechFormat::Wav => (
-            "audio/wav",
-            Some(audio::streaming_wav_header(crate::SPEECH_SAMPLE_RATE)),
-        ),
-        SpeechFormat::Pcm => ("audio/pcm", None),
+    let (sender, receiver) = mpsc::channel(4);
+    let complete = Arc::new(AtomicBool::new(false));
+    let delivery = Delivery { sender, sse };
+    tokio::spawn(stream_speech(
+        id.clone(),
+        response,
+        format,
+        encoder,
+        delivery,
+        complete.clone(),
+        in_use,
+    ));
+    let content_type = if sse {
+        "text/event-stream"
+    } else {
+        format.content_type()
     };
-    let header = futures_util::stream::iter(header.map(|h| Ok(Bytes::copy_from_slice(&h))));
-    let id = id.clone();
-    // Dropped when the client disconnects: that closes the connection to the worker, which
-    // stops generating, and releases this request's turn and hold on the model.
-    let audio = response.bytes_stream().map(move |chunk| {
-        let _held = &in_use;
-        chunk.inspect_err(|e| eprintln!("speech from `{id}` broke off: {e:?}"))
-    });
     Ok((
         [(header::CONTENT_TYPE, content_type)],
-        Body::from_stream(header.chain(audio)),
+        Body::from_stream(body_stream(receiver, complete)),
     )
         .into_response())
+}
+
+/// Carry one synthesis from the worker, through the encoder if the format has one, to the
+/// client's response body; then end the encoder and let go of the model. A client that stops
+/// reading for [`CLIENT_STALL`], or a synthesis that runs past [`SYNTHESIS_CAP`], is given up
+/// on: the connection to the worker closes, which stops it, and the model is free for the next
+/// request. Only a synthesis that finished marks `complete`.
+async fn stream_speech(
+    id: String,
+    response: reqwest::Response,
+    format: SpeechFormat,
+    mut encoder: Option<tokio::process::Child>,
+    delivery: Delivery,
+    complete: Arc<AtomicBool>,
+    in_use: InUse,
+) {
+    let relayed = tokio::time::timeout(
+        SYNTHESIS_CAP,
+        relay(response, format, encoder.as_mut(), &delivery),
+    )
+    .await
+    .unwrap_or_else(|_| Err(anyhow!("stopped after the cap of {SYNTHESIS_CAP:?}")));
+    if let Some(mut encoder) = encoder {
+        let _ = encoder.start_kill();
+        let _ = encoder.wait().await;
+    }
+    match relayed {
+        Ok(()) => complete.store(true, Ordering::Release),
+        Err(e) => eprintln!("speech from `{id}` ended early: {e:#}"),
+    }
+    drop(in_use);
+}
+
+async fn relay(
+    response: reqwest::Response,
+    format: SpeechFormat,
+    encoder: Option<&mut tokio::process::Child>,
+    out: &Delivery,
+) -> anyhow::Result<()> {
+    let mut pcm = response.bytes_stream();
+    match encoder {
+        None => {
+            if format == SpeechFormat::Wav {
+                out.send(&audio::streaming_wav_header(crate::SPEECH_SAMPLE_RATE))
+                    .await?;
+            }
+            while let Some(chunk) = pcm.next().await {
+                out.send(&chunk.context("reading the worker's audio")?)
+                    .await?;
+            }
+        }
+        Some(encoder) => {
+            let mut stdin = encoder.stdin.take().expect("stdin is piped");
+            let mut stdout = encoder.stdout.take().expect("stdout is piped");
+            let mut stderr = encoder.stderr.take().expect("stderr is piped");
+            let feed = async {
+                while let Some(chunk) = pcm.next().await {
+                    let chunk = chunk.context("reading the worker's audio")?;
+                    stdin
+                        .write_all(&chunk)
+                        .await
+                        .context("writing to the encoder")?;
+                }
+                // End of input: the encoder flushes and exits.
+                drop(stdin);
+                anyhow::Ok(())
+            };
+            let drain = async {
+                let mut buffer = vec![0; 16 * 1024];
+                loop {
+                    let read = stdout
+                        .read(&mut buffer)
+                        .await
+                        .context("reading the encoder")?;
+                    if read == 0 {
+                        return anyhow::Ok(());
+                    }
+                    out.send(&buffer[..read]).await?;
+                }
+            };
+            let messages = async {
+                let mut kept = Vec::new();
+                let _ = (&mut stderr).take(STDERR_KEPT).read_to_end(&mut kept).await;
+                let _ = tokio::io::copy(&mut stderr, &mut tokio::io::sink()).await;
+                anyhow::Ok(String::from_utf8_lossy(&kept).trim().to_owned())
+            };
+            let ((), (), messages) = tokio::try_join!(feed, drain, messages)?;
+            let status = encoder.wait().await.context("waiting for the encoder")?;
+            anyhow::ensure!(status.success(), "encoder failed ({status}): {messages:?}");
+        }
+    }
+    if out.sse {
+        // VoxBridge does not count tokens.
+        let done = json!({"type": "speech.audio.done", "usage": {
+            "input_tokens": 0, "output_tokens": 0, "total_tokens": 0,
+        }});
+        out.deliver(sse_event(&done)).await?;
+    }
+    Ok(())
+}
+
+/// The sending side of a speech response body.
+struct Delivery {
+    sender: mpsc::Sender<Bytes>,
+    /// Frame audio as server-sent `speech.audio.delta` events rather than sending it as is.
+    sse: bool,
+}
+
+impl Delivery {
+    async fn send(&self, audio: &[u8]) -> anyhow::Result<()> {
+        if self.sse {
+            let delta = json!({"type": "speech.audio.delta", "audio": base64(audio)});
+            self.deliver(sse_event(&delta)).await
+        } else {
+            self.deliver(Bytes::copy_from_slice(audio)).await
+        }
+    }
+
+    async fn deliver(&self, chunk: Bytes) -> anyhow::Result<()> {
+        match tokio::time::timeout(CLIENT_STALL, self.sender.send(chunk)).await {
+            Ok(Ok(())) => Ok(()),
+            Ok(Err(_)) => bail!("the client went away"),
+            Err(_) => bail!("the client accepted no audio for {CLIENT_STALL:?}"),
+        }
+    }
+}
+
+/// What `receiver` gets, then an error unless the synthesis was `complete`: a response cut off
+/// early must fail for the client rather than end as if it were whole.
+fn body_stream(
+    receiver: mpsc::Receiver<Bytes>,
+    complete: Arc<AtomicBool>,
+) -> impl futures_util::Stream<Item = std::io::Result<Bytes>> {
+    futures_util::stream::unfold(Some(receiver), move |receiver| {
+        let complete = complete.clone();
+        async move {
+            let mut receiver = receiver?;
+            match receiver.recv().await {
+                Some(chunk) => Some((Ok(chunk), Some(receiver))),
+                None if complete.load(Ordering::Acquire) => None,
+                None => Some((Err(std::io::Error::other("speech broke off")), None)),
+            }
+        }
+    })
+}
+
+fn sse_event(event: &Value) -> Bytes {
+    Bytes::from(format!("data: {event}\n\n"))
+}
+
+/// Standard base64 with padding.
+fn base64(bytes: &[u8]) -> String {
+    const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
+    for chunk in bytes.chunks(3) {
+        let n = chunk
+            .iter()
+            .enumerate()
+            .fold(0_u32, |n, (i, &b)| n | u32::from(b) << (16 - 8 * i));
+        for i in 0..4 {
+            if i <= chunk.len() {
+                out.push(char::from(ALPHABET[(n >> (18 - 6 * i) & 63) as usize]));
+            } else {
+                out.push('=');
+            }
+        }
+    }
+    out
 }
 
 enum ResponseFormat {
@@ -520,6 +772,10 @@ impl IntoResponse for ApiError {
 
 #[cfg(test)]
 mod tests {
+    use std::time::Instant;
+
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
     use super::*;
     use crate::standin::Standins;
 
@@ -531,6 +787,17 @@ mod tests {
         base
     }
 
+    /// A server for stand-in models `(id, footprint_mb, stand-in arguments)`, budget 100 MB.
+    async fn server(
+        name: &str,
+        models: &[(&str, u64, &[&str])],
+    ) -> (Standins, Arc<ModelManager>, String) {
+        let (standins, registry) = Standins::new(name, models);
+        let models = Arc::new(ModelManager::new(registry, 100, standins.dir.clone()));
+        let base = serve(models.clone()).await;
+        (standins, models, base)
+    }
+
     async fn speak(base: &str, body: Value) -> reqwest::Response {
         reqwest::Client::new()
             .post(format!("{base}/v1/audio/speech"))
@@ -540,17 +807,31 @@ mod tests {
             .unwrap()
     }
 
-    #[tokio::test]
-    async fn speech_streams_wav_and_hides_worker_errors() {
-        let (standins, registry) = Standins::new("gateway", &[("tone", 10, &[])]);
-        let models = Arc::new(ModelManager::new(registry, 100, standins.dir.clone()));
-        let base = serve(models.clone()).await;
+    fn tone(extra: Value) -> Value {
+        let mut body = json!({"model": "tone", "input": "hi", "voice": "Tone"});
+        body.as_object_mut()
+            .unwrap()
+            .extend(extra.as_object().unwrap().clone());
+        body
+    }
 
-        let wav = speak(
-            &base,
-            json!({"model": "tone", "input": "hi", "voice": "tone"}),
-        )
-        .await;
+    /// Wait up to `seconds` for `done`.
+    async fn eventually(seconds: u64, mut done: impl FnMut() -> bool) -> bool {
+        let deadline = Instant::now() + Duration::from_secs(seconds);
+        while !done() {
+            if Instant::now() > deadline {
+                return false;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        true
+    }
+
+    #[tokio::test]
+    async fn speech_streams_each_format_and_hides_worker_errors() {
+        let (_standins, models, base) = server("gateway", &[("tone", 10, &[])]).await;
+
+        let wav = speak(&base, tone(json!({"response_format": "wav"}))).await;
         assert_eq!(wav.status(), StatusCode::OK);
         assert_eq!(wav.headers()[header::CONTENT_TYPE], "audio/wav");
         let wav = wav.bytes().await.unwrap();
@@ -560,23 +841,293 @@ mod tests {
         let pcm = json!({"model": "tone", "input": "hi", "voice": {"id": "Tone"}, "response_format": "pcm"});
         assert_eq!(speak(&base, pcm).await.bytes().await.unwrap().len(), 48_000);
 
+        // mp3 when no format is named, as OpenAI does; each encoded format decodes back to the
+        // second of tone the stand-in speaks.
+        for (format, content_type) in [
+            (None, "audio/mpeg"),
+            (Some("opus"), "audio/opus"),
+            (Some("aac"), "audio/aac"),
+            (Some("flac"), "audio/flac"),
+        ] {
+            let body = match format {
+                Some(format) => tone(json!({"response_format": format})),
+                None => tone(json!({})),
+            };
+            let response = speak(&base, body).await;
+            assert_eq!(response.status(), StatusCode::OK, "{format:?}");
+            assert_eq!(response.headers()[header::CONTENT_TYPE], content_type);
+            let encoded = response.bytes().await.unwrap();
+            let samples = audio::decode(&encoded, &AtomicBool::new(false)).unwrap();
+            assert!(
+                (15_800..=17_200).contains(&samples.len()),
+                "{format:?}: {}",
+                samples.len()
+            );
+        }
+
         // The stand-in answers voice `fail` with a 500 naming a path.
-        let failed = speak(
-            &base,
-            json!({"model": "tone", "input": "hi", "voice": "fail"}),
-        )
-        .await;
+        let failed = speak(&base, tone(json!({"voice": "fail"}))).await;
         assert_eq!(failed.status(), StatusCode::INTERNAL_SERVER_ERROR);
         let body = failed.text().await.unwrap();
         assert!(!body.contains("secret"), "{body}");
+
+        // And voice `reject` with a 400 `invalid_input`, also naming a path: the client gets the
+        // fixed message for that code and none of the worker's text.
+        let rejected = speak(&base, tone(json!({"voice": "reject"}))).await;
+        assert_eq!(rejected.status(), StatusCode::BAD_REQUEST);
+        let body: Value = rejected.json().await.unwrap();
+        assert_eq!(body["error"]["message"], "the model could not read `input`");
+        assert_eq!(body["error"]["param"], "input");
+        models.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn speech_streams_as_server_sent_events() {
+        let (_standins, models, base) = server("gateway-sse", &[("tone", 10, &[])]).await;
+        let response = speak(
+            &base,
+            tone(json!({"response_format": "pcm", "stream_format": "sse"})),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(
+            response.headers()[header::CONTENT_TYPE],
+            "text/event-stream"
+        );
+        let text = response.text().await.unwrap();
+        let events: Vec<Value> = text
+            .split("\n\n")
+            .filter(|e| !e.is_empty())
+            .map(|e| serde_json::from_str(e.strip_prefix("data: ").unwrap()).unwrap())
+            .collect();
+        let (done, deltas) = events.split_last().unwrap();
+        assert_eq!(done["type"], "speech.audio.done");
+        assert_eq!(done["usage"]["total_tokens"], 0);
+        let audio: String = deltas
+            .iter()
+            .map(|d| {
+                assert_eq!(d["type"], "speech.audio.delta");
+                d["audio"].as_str().unwrap()
+            })
+            .collect::<Vec<_>>()
+            .join("|");
+        // Every delta is padded base64 of whole bytes: 0.1 s chunks of 4800 bytes.
+        assert_eq!(deltas.len(), 10);
+        assert!(
+            audio.split('|').all(|a| a.len() == 6400),
+            "{}",
+            &audio[..80]
+        );
+        models.shutdown().await;
+    }
+
+    #[test]
+    fn base64_matches_the_standard_vectors() {
+        for (plain, encoded) in [
+            ("", ""),
+            ("f", "Zg=="),
+            ("fo", "Zm8="),
+            ("foo", "Zm9v"),
+            ("foob", "Zm9vYg=="),
+            ("fooba", "Zm9vYmE="),
+            ("foobar", "Zm9vYmFy"),
+        ] {
+            assert_eq!(base64(plain.as_bytes()), encoded);
+        }
+        assert_eq!(base64(&[0xff, 0xfe, 0xfd]), "//79");
+    }
+
+    /// Fails if the gateway (or the encoder) holds audio back until the worker has finished:
+    /// the stand-in sends one chunk, then waits for the gate this test opens only once that
+    /// chunk has arrived.
+    #[tokio::test]
+    async fn the_first_audio_reaches_the_client_before_the_worker_finishes() {
+        let gate = std::env::temp_dir().join(format!("voxbridge-gate-{}", std::process::id()));
+        let _ = std::fs::remove_file(&gate);
+        let gate_arg = gate.display().to_string();
+        let (standins, models, base) =
+            server("gateway-first", &[("tone", 10, &["--gate", &gate_arg])]).await;
+        for (finished, format) in ["pcm", "mp3"].into_iter().enumerate() {
+            let _ = std::fs::remove_file(&gate);
+            let mut response = speak(&base, tone(json!({"response_format": format}))).await;
+            let first = tokio::time::timeout(Duration::from_secs(5), response.chunk())
+                .await
+                .unwrap_or_else(|_| panic!("{format}: no audio while the worker was held"))
+                .unwrap()
+                .unwrap();
+            assert!(!first.is_empty());
+            let events = standins.events("tone");
+            assert_eq!(events.matches("finished").count(), finished, "{format}");
+            std::fs::write(&gate, b"").unwrap();
+            while response.chunk().await.unwrap().is_some() {}
+        }
+        std::fs::remove_file(&gate).unwrap();
+        models.shutdown().await;
+    }
+
+    /// Send a speech request over a bare connection and read `bytes` of the response.
+    async fn raw_speech(base: &str, body: Value, bytes: usize) -> tokio::net::TcpStream {
+        let mut stream = tokio::net::TcpStream::connect(base.trim_start_matches("http://"))
+            .await
+            .unwrap();
+        let body = body.to_string();
+        let request = format!(
+            "POST /v1/audio/speech HTTP/1.1\r\nhost: x\r\ncontent-type: application/json\r\n\
+             content-length: {}\r\n\r\n{body}",
+            body.len()
+        );
+        stream.write_all(request.as_bytes()).await.unwrap();
+        let mut buffer = vec![0; bytes];
+        stream.read_exact(&mut buffer).await.unwrap();
+        assert!(
+            buffer.starts_with(b"HTTP/1.1 200"),
+            "{:?}",
+            String::from_utf8_lossy(&buffer)
+        );
+        stream
+    }
+
+    /// Encoders this test process runs now.
+    fn encoders() -> Vec<u32> {
+        let ps = std::process::Command::new("ps")
+            .args(["-A", "-o", "pid=,ppid=,args="])
+            .output()
+            .unwrap();
+        String::from_utf8_lossy(&ps.stdout)
+            .lines()
+            .filter_map(|line| {
+                let mut fields = line.split_whitespace();
+                let pid = fields.next()?.parse().ok()?;
+                let ppid: u32 = fields.next()?.parse().ok()?;
+                let args: Vec<_> = fields.collect();
+                (ppid == std::process::id() && args.contains(&"s16le")).then_some(pid)
+            })
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn a_client_that_disconnects_stops_the_worker_and_the_encoder() {
+        let long = &["--seconds", "600"][..];
+        let (standins, models, base) = server("gateway-gone", &[("tone", 10, long)]).await;
+        for format in ["pcm", "mp3"] {
+            let client = raw_speech(&base, tone(json!({"response_format": format})), 2000).await;
+            // Other tests' encoders may be listed too; they finish within a second or two.
+            let running = encoders();
+            assert!(
+                format == "pcm" || !running.is_empty(),
+                "{format}: no encoder"
+            );
+            drop(client);
+            let n = if format == "pcm" { 1 } else { 2 };
+            let stopped = || standins.events("tone").matches("stopped").count() == n;
+            assert!(
+                eventually(5, stopped).await,
+                "{format}: the worker kept generating"
+            );
+            // SAFETY: signal 0 only checks that the process exists.
+            let gone = || {
+                running
+                    .iter()
+                    .all(|&p| unsafe { libc::kill(p as _, 0) } != 0)
+            };
+            assert!(
+                eventually(5, gone).await,
+                "{format}: the encoder outlived the request"
+            );
+        }
+        models.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn a_client_that_stops_reading_is_given_up_on_and_frees_the_model() {
+        let fast = &["--seconds", "600", "--chunk-delay", "0"][..];
+        let (standins, models, base) = server("gateway-stall", &[("tone", 10, fast)]).await;
+        // Read the headers and a little audio, then nothing more.
+        let asked = Instant::now();
+        let stalled = raw_speech(&base, tone(json!({"response_format": "pcm"})), 2000).await;
+        // Given up on well before the overall cap would end it.
+        let given_up = SYNTHESIS_CAP - CLIENT_STALL - asked.elapsed();
+        assert!(
+            eventually(given_up.as_secs(), || standins
+                .events("tone")
+                .contains("stopped"))
+            .await,
+            "the worker is still blocked writing for a client that stopped reading"
+        );
+        // The model's only turn is free again.
+        let next = tokio::time::timeout(
+            Duration::from_secs(2),
+            speak(
+                &base,
+                tone(json!({"response_format": "pcm", "input": "again"})),
+            ),
+        )
+        .await
+        .expect("the stalled request still holds the model");
+        assert_eq!(next.status(), StatusCode::OK);
+        drop(stalled);
+        models.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn a_synthesis_past_its_cap_is_cut_off_as_a_failure() {
+        let slow = &["--seconds", "600"][..];
+        let (_standins, models, base) = server("gateway-cap", &[("tone", 10, slow)]).await;
+        let started = Instant::now();
+        let mut response = speak(&base, tone(json!({"response_format": "pcm"}))).await;
+        let ended = loop {
+            match response.chunk().await {
+                Ok(Some(_)) => continue,
+                ended => break ended,
+            }
+        };
+        assert!(ended.is_err(), "a cut-off synthesis ended as if whole");
+        assert!(
+            started.elapsed() >= SYNTHESIS_CAP,
+            "{:?}",
+            started.elapsed()
+        );
+        models.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn a_worker_that_dies_mid_stream_fails_the_response() {
+        let dies = &["--die-after", "3"][..];
+        let (standins, models, base) = server("gateway-dies", &[("tone", 10, dies)]).await;
+        for format in ["pcm", "mp3", "wav"] {
+            let response = speak(&base, tone(json!({"response_format": format}))).await;
+            assert_eq!(response.status(), StatusCode::OK, "{format}");
+            assert!(
+                response.bytes().await.is_err(),
+                "{format}: ended as if whole"
+            );
+        }
+        // Each request found the last worker dead and started a fresh one.
+        assert_eq!(standins.pids("tone").len(), 3);
+        models.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn a_cold_start_past_the_wait_is_503_with_retry_after() {
+        let slow = &["--slow-start", "5"][..];
+        let (_standins, models, base) = server("gateway-cold", &[("tone", 10, slow)]).await;
+        let response = speak(&base, tone(json!({"response_format": "pcm"}))).await;
+        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(response.headers()[header::RETRY_AFTER], "10");
+        let body: Value = response.json().await.unwrap();
+        assert!(
+            body["error"]["message"]
+                .as_str()
+                .unwrap()
+                .contains("still starting"),
+            "{body}"
+        );
         models.shutdown().await;
     }
 
     #[tokio::test]
     async fn a_bad_speech_request_is_rejected_before_any_worker_starts() {
-        let (standins, registry) = Standins::new("gateway-bad", &[("tone", 10, &[])]);
-        let models = Arc::new(ModelManager::new(registry, 100, standins.dir.clone()));
-        let base = serve(models.clone()).await;
+        let (standins, models, base) = server("gateway-bad", &[("tone", 10, &[])]).await;
         let long = "a".repeat(MAX_SPEECH_CHARS + 1);
         let at_limit = "अ".repeat(MAX_SPEECH_CHARS);
         for (field, value) in [
@@ -585,9 +1136,9 @@ mod tests {
             ("voice", json!("alloy")),
             ("language", json!("hi")),
             ("speed", json!(1.5)),
-            ("response_format", json!("mp3")),
+            ("response_format", json!("ogg")),
             ("instructions", json!("whisper")),
-            ("stream_format", json!("sse")),
+            ("stream_format", json!("chunks")),
             ("voice", json!(7)),
         ] {
             let mut body = json!({"model": "tone", "input": "hi", "voice": "Tone"});
@@ -601,6 +1152,10 @@ mod tests {
         )
         .await;
         assert_eq!(missing.status(), StatusCode::NOT_FOUND);
+        // The speech body limit is 64 KiB, not the 25 MiB upload limit.
+        let padding = "x".repeat(MAX_SPEECH_BODY_BYTES);
+        let large = speak(&base, tone(json!({"padding": padding}))).await;
+        assert_eq!(large.status(), StatusCode::PAYLOAD_TOO_LARGE);
         assert!(standins.pids("tone").is_empty(), "a worker started");
 
         // Exactly the limit, counted in characters rather than bytes, is accepted.

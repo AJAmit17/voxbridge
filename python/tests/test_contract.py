@@ -4,7 +4,9 @@ Starts the built `voxbridge serve` on a free loopback port and talks to it with 
 `base_url` changed. Speech-to-text models to exercise come from `VOXBRIDGE_STT_MODELS`
 (comma-separated, default `whisper-tiny`); text-to-speech models from `VOXBRIDGE_TTS_MODELS`
 (comma-separated, default none: each starts a worker and loads the model); cargo features for
-the build from `VOXBRIDGE_FEATURES`, for example `metal`.
+the build from `VOXBRIDGE_FEATURES`, for example `metal`. Speech is always also exercised
+against `standin`, a second server whose only model is the stand-in worker
+(`workers/standin.py`, a tone with no model behind it).
 
 Experimental models among them are opted in with `--experimental`; the others stay unavailable.
 
@@ -16,14 +18,17 @@ the `samples/jfk.wav` clip shipped by github.com/ggml-org/whisper.cpp. Fixture
 """
 
 import array
+import base64
 import io
 import json
 import math
 import os
+import platform
 import secrets
 import signal
 import socket
 import subprocess
+import sys
 import time
 import tomllib
 import urllib.error
@@ -66,25 +71,81 @@ def get_json(url: str) -> dict:
 
 
 @pytest.fixture(scope="session")
-def server(tmp_path_factory: pytest.TempPathFactory) -> Iterator[str]:
-    """Base URL of a running server; the server is stopped even when tests fail."""
+def binary() -> Path:
     features = os.environ.get("VOXBRIDGE_FEATURES", "")
     build = ["cargo", "build", "--bin", "voxbridge"]
     if features:
         build += ["--features", features]
     subprocess.run(build, cwd=REPO, check=True)
+    return REPO / "target/debug/voxbridge"
 
+
+@pytest.fixture(scope="session")
+def server(binary: Path, tmp_path_factory: pytest.TempPathFactory) -> Iterator[str]:
+    """Base URL of a running server for the repository's models."""
+    yield from serve(binary, REPO / "models", tmp_path_factory)
+
+
+STANDIN = "standin"
+
+
+@pytest.fixture(scope="session")
+def standin_server(
+    binary: Path, tmp_path_factory: pytest.TempPathFactory
+) -> Iterator[str]:
+    """Base URL of a running server whose one model is the stand-in worker, speaking for 2 s."""
+    models = tmp_path_factory.mktemp("standin") / "models"
+    models.mkdir()
+    here = {
+        ("darwin", "arm64"): "macos-arm64",
+        ("linux", "x86_64"): "linux-cpu",
+        ("linux", "aarch64"): "linux-cpu",
+    }[(sys.platform, platform.machine())]
+    command = [
+        "python3",
+        str(REPO / "python/workers/standin.py"),
+        "--pid-file",
+        str(models.parent / "standin.pids"),
+        "--seconds",
+        "2",
+    ]
+    (models / f"{STANDIN}.toml").write_text(
+        f"""
+        id = "{STANDIN}"
+        repository = "test/standin"
+        revision = "0000000000000000000000000000000000000000"
+        class = "default"
+        tasks = ["tts"]
+        languages = ["en"]
+        voices = ["Tone", "fail", "reject"]
+        license = {{ code = "MIT", weights = "MIT", gated = false }}
+
+        [[backends]]
+        platform = "{here}"
+        runtime = "worker"
+        command = {json.dumps(command)}
+        measured = {{ footprint_mb = 10 }}
+        """
+    )
+    yield from serve(binary, models, tmp_path_factory)
+
+
+def serve(
+    binary: Path, models: Path, tmp_path_factory: pytest.TempPathFactory
+) -> Iterator[str]:
+    """Run `binary` on `models` until the session ends, even when tests fail."""
     port = free_port()
     log = tmp_path_factory.mktemp("server") / "voxbridge.log"
     opt_in = [
         arg
         for model in STT_MODELS + TTS_MODELS
-        if manifest(model)["class"] == "experimental"
+        if (models / f"{model}.toml").exists()
+        and manifest(model)["class"] == "experimental"
         for arg in ("--experimental", model)
     ]
     with log.open("w") as log_file:
         process = subprocess.Popen(
-            [REPO / "target/debug/voxbridge", "serve", "--bind", f"127.0.0.1:{port}"]
+            [binary, "serve", "--bind", f"127.0.0.1:{port}", "--models", models]
             + opt_in,
             cwd=REPO,
             stdout=log_file,
@@ -119,6 +180,15 @@ def server(tmp_path_factory: pytest.TempPathFactory) -> Iterator[str]:
 def client(server: str) -> openai.OpenAI:
     # The server takes no key; the client insists on one.
     return openai.OpenAI(base_url=f"{server}/v1", api_key="unused")
+
+
+@pytest.fixture(scope="session")
+def standin_client(standin_server: str) -> openai.OpenAI:
+    return openai.OpenAI(base_url=f"{standin_server}/v1", api_key="unused")
+
+
+def speech_client(request: pytest.FixtureRequest, model: str) -> openai.OpenAI:
+    return request.getfixturevalue("standin_client" if model == STANDIN else "client")
 
 
 def clip_language(model: str) -> str:
@@ -281,7 +351,8 @@ def test_voices_lists_each_models_voices(server: str) -> None:
         {"voice": "alloy"},
         {"model": STT_MODELS[0]},
         {"speed": 1.5},
-        {"response_format": "mp3"},
+        {"response_format": "ogg"},
+        {"stream_format": "chunks"},
         {"extra_body": {"language": "fr"}},
         {"instructions": "speak slowly"},
     ],
@@ -315,7 +386,11 @@ SENTENCES = {
 
 def speech_request(model: str) -> dict:
     """The model's first voice, speaking Hindi if it can, else English."""
-    m = manifest(model)
+    m = (
+        manifest(model)
+        if model != STANDIN
+        else {"languages": ["en"], "voices": ["Tone"]}
+    )
     language = next(lang for lang in SENTENCES if lang in m["languages"])
     return {
         "model": model,
@@ -323,6 +398,20 @@ def speech_request(model: str) -> dict:
         "input": SENTENCES[language],
         "extra_body": {"language": language},
     }
+
+
+def decode(audio: bytes) -> bytes:
+    """Any encoded audio as 24 kHz 16-bit mono PCM, through ffmpeg."""
+    return subprocess.run(
+        ["ffmpeg", "-loglevel", "error", "-i", "pipe:0"]
+        + ["-f", "s16le", "-ac", "1", "-ar", str(SPEECH_SAMPLE_RATE), "pipe:1"],
+        input=audio,
+        capture_output=True,
+        check=True,
+    ).stdout
+
+
+SPEAKERS = [STANDIN, *TTS_MODELS]
 
 
 def check_speech(pcm: bytes) -> float:
@@ -336,8 +425,73 @@ def check_speech(pcm: bytes) -> float:
     return seconds
 
 
-@pytest.mark.parametrize("model", TTS_MODELS)
-def test_speech_wav(client: openai.OpenAI, model: str) -> None:
+@pytest.mark.parametrize("model", SPEAKERS)
+def test_speech_is_mp3_by_default(request: pytest.FixtureRequest, model: str) -> None:
+    response = speech_client(request, model).audio.speech.create(
+        **speech_request(model)
+    )
+    assert response.response.headers["content-type"] == "audio/mpeg"
+    audio = response.content
+    # An ID3 tag or an MPEG audio frame.
+    assert audio[:3] == b"ID3" or (audio[0] == 0xFF and audio[1] & 0xE0 == 0xE0)
+    check_speech(decode(audio))
+
+
+@pytest.mark.parametrize(
+    "response_format, content_type, magic",
+    [
+        ("opus", "audio/opus", b"OggS"),
+        ("aac", "audio/aac", b"\xff"),
+        ("flac", "audio/flac", b"fLaC"),
+    ],
+)
+def test_speech_encoded_formats(
+    standin_client: openai.OpenAI, response_format: str, content_type: str, magic: bytes
+) -> None:
+    response = standin_client.audio.speech.create(
+        **speech_request(STANDIN), response_format=response_format
+    )
+    assert response.response.headers["content-type"] == content_type
+    assert response.content.startswith(magic)
+    check_speech(decode(response.content))
+
+
+@pytest.mark.parametrize("model", SPEAKERS)
+def test_speech_server_sent_events(request: pytest.FixtureRequest, model: str) -> None:
+    """The form LiveKit asks for: `speech.audio.delta` events of base64 audio, then
+    `speech.audio.done` (shapes from OpenAI's published OpenAPI description)."""
+    client = speech_client(request, model)
+    events = []
+    with client.audio.speech.with_streaming_response.create(
+        **speech_request(model), response_format="pcm", stream_format="sse"
+    ) as response:
+        assert response.headers["content-type"] == "text/event-stream"
+        for line in response.iter_lines():
+            if line:
+                assert line.startswith("data: "), line
+                events.append(json.loads(line.removeprefix("data: ")))
+    *deltas, done = events
+    assert done["type"] == "speech.audio.done"
+    assert set(done["usage"]) == {"input_tokens", "output_tokens", "total_tokens"}
+    assert deltas and all(d["type"] == "speech.audio.delta" for d in deltas)
+    check_speech(b"".join(base64.b64decode(d["audio"]) for d in deltas))
+
+
+def test_a_worker_rejection_is_400_with_a_fixed_message(
+    standin_client: openai.OpenAI,
+) -> None:
+    # The stand-in refuses voice `reject` with a message naming a path.
+    with pytest.raises(openai.BadRequestError) as e:
+        standin_client.audio.speech.create(
+            **(speech_request(STANDIN) | {"voice": "reject"})
+        )
+    assert e.value.body["message"] == "the model could not read `input`"
+    assert "secret" not in str(e.value)
+
+
+@pytest.mark.parametrize("model", SPEAKERS)
+def test_speech_wav(request: pytest.FixtureRequest, model: str) -> None:
+    client = speech_client(request, model)
     audio = client.audio.speech.create(
         **speech_request(model), response_format="wav"
     ).content
@@ -350,10 +504,11 @@ def test_speech_wav(client: openai.OpenAI, model: str) -> None:
     check_speech(audio[44:])
 
 
-@pytest.mark.parametrize("model", TTS_MODELS)
+@pytest.mark.parametrize("model", SPEAKERS)
 def test_speech_streams_pcm_as_it_is_generated(
-    client: openai.OpenAI, model: str
+    request: pytest.FixtureRequest, model: str
 ) -> None:
+    client = speech_client(request, model)
     started = time.monotonic()
     arrivals, pcm = [], b""
     with client.audio.speech.with_streaming_response.create(

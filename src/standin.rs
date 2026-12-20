@@ -62,6 +62,11 @@ impl Standins {
     pub fn pids(&self, id: &str) -> Vec<[u32; 2]> {
         pids(&self.dir.join(format!("{id}.pids")))
     }
+
+    /// How each start and synthesis of `id` went, one line each (see the stand-in).
+    pub fn events(&self, id: &str) -> String {
+        events(&self.dir.join(format!("{id}.pids")))
+    }
 }
 
 impl Drop for Standins {
