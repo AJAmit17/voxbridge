@@ -40,14 +40,35 @@ STREAMING_INTERVAL = 0.32
 # The longest speech one request may produce, in codec frames (12.5 a second), grows with the
 # normalised text: mlx-audio's fixed default (1500 frames, 2 minutes) cut long input short.
 # Hindi reads at about 1.8 frames a character (an 8-second sentence of 55 characters); 4 leaves
-# room for slow voices and pauses, and the extra 10 s for very short input. At the gateway's
-# 4096-character limit that is at most 16,509 frames (22 minutes), inside the backbone's 32,768
-# positions.
+# room for slow voices and pauses, and the extra 10 s for very short input.
+# Normalisation writes numbers and symbols out as words, so text can grow several times over (a
+# run of digits sixfold). Normalised text longer than twice the gateway's 4096-character limit is
+# refused, and no request gets more than the frames of 4096 normalised characters: 16,509 (22
+# minutes). With a prompt of at most 8192 characters' tokens that stays inside the backbone's
+# 32,768 positions.
 # ponytail: memory grows by about 112 KB per frame of context (28 layers of 8 key-value heads of
-# 128 bf16 values, twice), up to about 2 GB at that limit; the measured footprint is of a short
+# 128 bf16 values, twice), up to about 2 GB at that ceiling; the measured footprint is of a short
 # sentence and the budget does not count the growth.
 FRAMES_PER_CHARACTER = 4
 EXTRA_FRAMES = 125
+MAX_INPUT_CHARACTERS = 4096  # the gateway's limit
+MAX_NORMALISED_CHARACTERS = 2 * MAX_INPUT_CHARACTERS
+MAX_FRAMES = EXTRA_FRAMES + FRAMES_PER_CHARACTER * MAX_INPUT_CHARACTERS
+
+
+class TooLong(ValueError):
+    pass
+
+
+def frame_budget(text: str, language: str) -> tuple[str, int]:
+    """`text` normalised, and the most frames its speech may take. Raises `TooLong` if the
+    normalised text is too long, and `ValueError` if it cannot be normalised."""
+    text = normalise_text(text, language)
+    if len(text) > MAX_NORMALISED_CHARACTERS:
+        raise TooLong(
+            f"normalised text has {len(text)} characters, over {MAX_NORMALISED_CHARACTERS}"
+        )
+    return text, min(MAX_FRAMES, EXTRA_FRAMES + FRAMES_PER_CHARACTER * len(text))
 
 
 def log(message: str) -> None:
@@ -107,11 +128,11 @@ class Handler(protocol.Handler):
 
         started = time.monotonic()
         try:
-            text = normalise_text(text, language)
+            text, max_frames = frame_budget(text, language)
         except ValueError as e:
             log(f"refused input: {e}")
-            return self.error(400, str(e), code="invalid_input")
-        max_frames = EXTRA_FRAMES + FRAMES_PER_CHARACTER * len(text)
+            code = "input_too_long" if isinstance(e, TooLong) else "invalid_input"
+            return self.error(400, str(e), code=code)
         chunks = self.model.generate(
             text,
             voice=voice,
