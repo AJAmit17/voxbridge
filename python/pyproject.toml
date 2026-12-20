@@ -8,6 +8,29 @@ dependencies = []
 mlx = [
     "mlx-audio==0.6.12",
 ]
+# Indic Parler-TTS on PyTorch (python/workers/indic_parler.py). parler-tts pins transformers
+# 4.46.1, which mlx-audio's newer transformers cannot share an environment with.
+# - torch 2.16 removed torch.jit.script, which Descript's codec (dac.nn.layers) calls on import.
+# - sentencepiece 0.2.1 and later ship protobuf-5 generated code; audiotools keeps protobuf below 5.
+parler = [
+    "parler-tts==0.2.2",
+    "sentencepiece==0.2.0",
+    "torch==2.15.0",
+    "transformers==4.46.1",
+]
+
+[tool.uv]
+conflicts = [[{ extra = "mlx" }, { extra = "parler" }]]
+# parler-tts asks for audiotools from git, as 0.7.4 is not on PyPI. That repository keeps test
+# files in Git LFS; GitHub's archive of the same commit needs neither git nor LFS.
+override-dependencies = [
+    "descript-audiotools @ https://github.com/descriptinc/audiotools/archive/348ebf2034ce24e2a91a553e3171cb00c0c71678.tar.gz",
+]
+
+[tool.uv.sources]
+# The PyPI release (0.2.3) depends on unofficial forks of Descript's packages; this commit, the
+# repository's latest, depends on the official ones.
+parler-tts = { git = "https://github.com/huggingface/parler-tts", rev = "d108732cd57788ec86bc857d99a6cabd66663d68" }
 
 [dependency-groups]
 dev = [

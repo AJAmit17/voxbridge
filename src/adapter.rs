@@ -36,6 +36,9 @@ pub struct Speech<'a> {
     pub voice: &'a str,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub language: Option<&'a str>,
+    /// How to speak, for a model with the `instructions` capability.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub instructions: Option<&'a str>,
 }
 
 #[derive(Debug)]
@@ -77,7 +80,8 @@ impl WorkerAdapter {
             .is_ok_and(|r| r.status().is_success())
     }
 
-    /// Start synthesis. The body streams OpenAI's `pcm`: 24 kHz, 16-bit, mono, little-endian.
+    /// Start synthesis. The body streams `pcm`: 16-bit, mono, little-endian, at the model's
+    /// `sample_rate` (OpenAI's is 24 kHz).
     /// Dropping the response closes the connection, which tells the worker to stop.
     pub async fn speech(&self, speech: &Speech<'_>) -> Result<reqwest::Response, SpeechError> {
         #[derive(Serialize)]

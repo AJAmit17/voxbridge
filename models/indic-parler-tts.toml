@@ -1,0 +1,89 @@
+id = "indic-parler-tts"
+repository = "ai4bharat/indic-parler-tts"
+revision = "660bc53c64ae83150613264111708a0465211237"
+# Gated on Hugging Face, so experimental although Apache-2.0: serve it with `--experimental indic-parler-tts`.
+class = "experimental"
+tasks = ["tts"]
+# The card's 21 officially supported languages. `brx`, `doi`, `kok`, `mai`, `mni`, `sat` have no ISO 639-1
+# code; these are ISO 639-2/3. The card supports Chhattisgarhi, Kashmiri and Punjabi unofficially; they are
+# not listed.
+languages = [
+    "as", "bn", "brx", "doi", "en", "gu", "hi", "kn", "kok", "mai", "ml", "mni", "mr", "ne", "or", "sa", "sat",
+    "sd", "ta", "te", "ur",
+]
+# The card's speaker table, in its order: 69 entries, 68 names (Riya is listed for Bengali and English).
+# Names match without regard to case.
+voices = [
+    "Amit", "Sita", "Poonam", "Rakesh", "Arjun", "Aditi", "Tapan", "Rashmi", "Arnav", "Riya", "Bikram", "Maya",
+    "Kalpana", "Bhanu", "Champa", "Karan", "Thoma", "Mary", "Swapna", "Dinesh", "Meera", "Jatin", "Aakash",
+    "Sneha", "Kabir", "Tisha", "Chingkhei", "Thoiba", "Priya", "Tarun", "Gauri", "Nisha", "Raghav", "Kavya",
+    "Ravi", "Vikas", "Yash", "Neha", "Rohit", "Divya", "Aman", "Rani", "Suresh", "Anu", "Chetan", "Vidya",
+    "Anjali", "Anju", "Harish", "Laishram", "Ranjit", "Sanjay", "Sunita", "Nikhil", "Radha", "Varun", "Isha",
+    "Amrita", "Manas", "Debjani", "Divjot", "Gurpreet", "Aryan", "Kavitha", "Jaya", "Prakash", "Lalitha", "Kiran",
+]
+# The codec (DAC 44 kHz) produces 44.1 kHz audio; the core resamples only `pcm`, to OpenAI's 24 kHz.
+sample_rate = 44100
+limits = [
+    "The model is steered by a description in words. It reads \"<voice>'s voice. <instructions>\", or a default delivery (moderate pace and pitch, very clear audio) in place of the instructions when there are none. Instructions describing a different speaker contradict `voice`.",
+    "`instructions` up to 1000 characters. The card's descriptions name pace, pitch, expressivity, reverberation, background noise and recording quality; emotions are officially supported in as, bn, brx, doi, kn, ml, mr, ne, sa and ta only.",
+    "Input up to 300 characters; longer input is refused. Speech per request is capped at 0.2 s per character plus 3 s, and at 30 s (the checkpoint's own generation limit); reaching the cap fails the response instead of ending it early.",
+    "Slower than real time on Apple's GPU: generating takes about twice as long as a short sentence plays, and about four times as long as 24 s of speech, so streamed audio arrives more slowly than it plays.",
+    "`language` is accepted and not used: the model takes the language from the script of `input`.",
+    "Each speaker is recommended for some languages only (see the card); other combinations are cross-lingual.",
+    "Speech is sampled: the same request gives different audio each time.",
+    "Speed is fixed at 1.0; ask for a pace in `instructions`.",
+    "One generation at a time.",
+]
+
+# code: LICENSE in github.com/huggingface/parler-tts (Apache-2.0), the library the worker runs, pinned at
+# commit d108732cd57788ec86bc857d99a6cabd66663d68 in python/pyproject.toml.
+# weights: the Hugging Face card's `license: apache-2.0` metadata and its License section ("permissively
+# licensed under the Apache 2.0 license"), at this revision.
+# gated: "auto" on Hugging Face (Hub API, 2026-12-20); the gate shows no terms beyond the license.
+# The checkpoint holds every network the model runs: the decoder, the Flan-T5 text encoder, and Descript's
+# DAC 44 kHz codec, whose weights Descript releases under MIT (THIRD_PARTY_NOTICES.md).
+[license]
+code = "Apache-2.0"
+weights = "Apache-2.0"
+gated = true
+
+# The description is tokenized with the text encoder's own tokenizer, which the checkpoint does not include:
+# the card loads it from google/flan-t5-large (Apache-2.0, card metadata), here pinned. Only the tokenizer
+# files are downloaded, not the model.
+[[requires]]
+name = "description_tokenizer"
+repository = "google/flan-t5-large"
+revision = "0613663d0d48ea86ba8cb3d7a44f0f65dc596a2a"
+license = "Apache-2.0"
+
+# The model also designs a voice from a description that names no speaker. VoxBridge always names one
+# (`voice` is required), so voice design is left out.
+[capabilities]
+streaming = "native"
+instructions = "native"
+
+# Worker: python/workers/indic_parler.py on parler-tts and PyTorch 2.15, in an environment of its own
+# (python/.venv-parler), since the `parler` and `mlx` extras need different versions of shared packages and
+# the Maya 2 worker may be running from python/.venv. It chose MPS on this Mac.
+[[backends]]
+platform = "macos-arm64"
+runtime = "worker"
+command = [
+    "env", "UV_PROJECT_ENVIRONMENT=.venv-parler",
+    "uv", "run", "--directory", "python", "--extra", "parler",
+    "python", "workers/indic_parler.py",
+    "--repository", "{repository}", "--revision", "{revision}",
+    "--description-tokenizer", "{description_tokenizer.repository}",
+    "--description-tokenizer-revision", "{description_tokenizer.revision}",
+]
+quantization = "f32"
+
+# Measured 2026-12-20 on an Apple M5 with 24 GB, f32 on MPS, through python/scripts/parler_probe.py (warm,
+# offline). Real-time factor and first audio: one 56-character Hindi sentence (voice Divya, 5.0 s of speech:
+# 1.94, 1063 ms) and one 66-character Kannada sentence (Anu, 4.5 s: 1.89, 1065 ms), load average about 3-4.
+# Footprint: the peak while speaking a 296-character Hindi paragraph, 24.5 s of speech, near the 30 s cap
+# (`/usr/bin/time -l`, 7,625,198,496 bytes); 4.7 GB after load. Single readings, not a benchmark.
+[backends.measured]
+footprint_mb = 7630
+real_time_factor = 1.9
+time_to_first_audio_ms = 1065

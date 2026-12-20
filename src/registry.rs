@@ -31,12 +31,19 @@ pub struct Manifest {
     pub voices: Vec<String>,
     /// Longest audio a speech-to-text model takes, in seconds; longer uploads are refused.
     pub max_audio_seconds: Option<f64>,
+    /// Samples a second of the `pcm` a text-to-speech model's worker sends: its codec's own rate.
+    #[serde(default = "openai_speech_rate")]
+    pub sample_rate: u32,
     /// Set by [`Registry::opt_in`]: an experimental model is served only once opted in.
     #[serde(skip)]
     opted_in: bool,
     /// Weights from other repositories the model cannot run without, such as an audio codec.
     #[serde(default)]
     pub requires: Vec<Requirement>,
+}
+
+fn openai_speech_rate() -> u32 {
+    crate::SPEECH_SAMPLE_RATE
 }
 
 /// Weights a model needs from a repository of their own, under a license of their own.
@@ -181,6 +188,11 @@ impl Manifest {
             );
         }
         ensure!(!self.tasks.is_empty(), "field `tasks`: empty");
+        ensure!(
+            (8_000..=192_000).contains(&self.sample_rate),
+            "field `sample_rate`: expected 8000 to 192000 samples a second, got {}",
+            self.sample_rate
+        );
         ensure!(!self.backends.is_empty(), "field `backends`: empty");
         ensure!(
             self.class != Class::Excluded,
@@ -518,6 +530,28 @@ mod tests {
         assert_eq!(maya.backends[0].runtime, Runtime::Worker);
         assert_eq!(maya.requires[0].name, "codec");
         assert_eq!(maya.requires[0].license, "CC-BY-4.0");
+        let parler = registry.get("indic-parler-tts").unwrap();
+        assert_eq!(parler.class, Class::Experimental);
+        assert_eq!(parler.sample_rate, 44_100);
+        assert_eq!(parler.capabilities["instructions"], Mark::Native);
+        assert_eq!(parler.requires[0].name, "description_tokenizer");
+    }
+
+    #[test]
+    fn rejects_a_sample_rate_out_of_range() {
+        for rate in ["0", "7999", "192001"] {
+            let text = WORKER.replace(
+                "tasks = [\"tts\"]",
+                &format!("tasks = [\"tts\"]\nsample_rate = {rate}"),
+            );
+            let err = Manifest::parse(&text).unwrap_err().to_string();
+            assert!(err.contains("`sample_rate`"), "{rate}: {err}");
+        }
+        let text = WORKER.replace(
+            "tasks = [\"tts\"]",
+            "tasks = [\"tts\"]\nsample_rate = 44100",
+        );
+        assert_eq!(Manifest::parse(&text).unwrap().sample_rate, 44_100);
     }
 
     const WORKER: &str = r#"
@@ -547,6 +581,7 @@ mod tests {
         let m = Manifest::parse(WORKER).unwrap();
         assert_eq!(m.backends[0].runtime, Runtime::Worker);
         assert_eq!(m.backends[0].footprint_mb(), 5950);
+        assert_eq!(m.sample_rate, crate::SPEECH_SAMPLE_RATE);
         assert_eq!(m.voice("AHANA"), Some("Ahana"));
         assert_eq!(m.voice("alloy"), None);
         assert_eq!(m.requires[0].license, "CC-BY-4.0");
