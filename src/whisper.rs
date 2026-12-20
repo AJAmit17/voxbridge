@@ -1,5 +1,8 @@
 //! Whisper speech-to-text on whisper.cpp.
 
+use std::ffi::c_void;
+use std::sync::atomic::{AtomicBool, Ordering};
+
 use whisper_rs::{
     FullParams, SamplingStrategy, WhisperContext, WhisperContextParameters, WhisperError,
 };
@@ -19,8 +22,20 @@ impl Whisper {
 }
 
 impl SpeechToText for Whisper {
-    fn transcribe(&self, samples: &[f32], language: Option<&str>) -> anyhow::Result<Transcript> {
+    fn transcribe(
+        &self,
+        samples: &[f32],
+        language: Option<&str>,
+        cancel: &AtomicBool,
+    ) -> anyhow::Result<Transcript> {
         let mut params = FullParams::new(SamplingStrategy::Greedy { best_of: 1 });
+        // whisper.cpp polls this between encoder and decoder steps and inside graph compute.
+        // SAFETY: the callback only reads the `AtomicBool` behind the pointer, and `cancel`
+        // outlives `state.full`, the only call that can invoke it.
+        unsafe {
+            params.set_abort_callback(Some(cancelled));
+            params.set_abort_callback_user_data(std::ptr::from_ref(cancel) as *mut c_void);
+        }
         params.set_language(Some(language.unwrap_or("auto")));
         params.set_print_special(false);
         params.set_print_progress(false);
@@ -49,4 +64,9 @@ impl SpeechToText for Whisper {
             segments,
         })
     }
+}
+
+unsafe extern "C" fn cancelled(cancel: *mut c_void) -> bool {
+    // SAFETY: `transcribe` passes a pointer to an `AtomicBool` that outlives the call.
+    unsafe { (*(cancel as *const AtomicBool)).load(Ordering::Relaxed) }
 }

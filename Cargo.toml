@@ -25,3 +25,6 @@ whisper-rs = "0.16.0"
 metal = ["whisper-rs/metal"]
 coreml = ["ort/coreml"]
 cuda = ["whisper-rs/cuda", "ort/cuda"]
+
+[dev-dependencies]
+tokio = { version = "1.54.2", features = ["time"] }

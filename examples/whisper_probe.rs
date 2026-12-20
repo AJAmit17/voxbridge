@@ -5,6 +5,7 @@
 
 mod common;
 
+use std::sync::atomic::AtomicBool;
 use std::time::Instant;
 
 use voxbridge::stt::SpeechToText;
@@ -26,7 +27,7 @@ fn main() {
 
     let started = Instant::now();
     let text = whisper
-        .transcribe(&samples, language)
+        .transcribe(&samples, language, &AtomicBool::new(false))
         .expect("transcribe")
         .text;
     let transcribe_s = started.elapsed().as_secs_f64();

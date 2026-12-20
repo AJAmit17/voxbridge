@@ -38,6 +38,11 @@ def main() -> None:
     p.add_argument(
         "--interval", type=float, default=0.32, help="streaming chunk length, seconds"
     )
+    p.add_argument(
+        "--warm",
+        action="store_true",
+        help="generate once before timing, so the numbers exclude first-call setup",
+    )
     args = p.parse_args()
 
     t0 = time.perf_counter()
@@ -50,6 +55,10 @@ def main() -> None:
         kwargs["lang_code"] = args.lang
     if args.voice:
         kwargs["voice"] = args.voice
+
+    if args.warm:
+        for _ in model.generate(args.text, **kwargs):
+            pass
 
     chunks, first_audio_s, sample_rate = [], None, None
     t0 = time.perf_counter()
@@ -71,6 +80,7 @@ def main() -> None:
                 "model": args.model,
                 "lang": args.lang,
                 "voice": args.voice,
+                "warm": args.warm,
                 "load_s": round(load_s, 2),
                 "time_to_first_audio_s": round(first_audio_s, 3),
                 "generate_s": round(gen_s, 2),

@@ -72,7 +72,7 @@ pub struct Backend {
     pub measured: Option<Measured>,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum Platform {
     MacosArm64,
@@ -80,7 +80,22 @@ pub enum Platform {
     LinuxCpu,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+impl Platform {
+    /// The platform this binary serves on, or `None` for one no manifest can name.
+    pub fn current() -> Option<Self> {
+        if cfg!(all(target_os = "macos", target_arch = "aarch64")) {
+            Some(Self::MacosArm64)
+        } else if cfg!(all(target_os = "linux", feature = "cuda")) {
+            Some(Self::LinuxCuda)
+        } else if cfg!(target_os = "linux") {
+            Some(Self::LinuxCpu)
+        } else {
+            None
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
 pub enum Runtime {
     #[serde(rename = "whisper.cpp")]
     WhisperCpp,
@@ -103,9 +118,18 @@ impl Manifest {
     }
 
     fn validate(&self) -> anyhow::Result<()> {
+        // Both parts become cache directory names, so neither may climb out of the cache.
+        let part_ok = |part: &str| {
+            !part.is_empty()
+                && part != "."
+                && part != ".."
+                && part
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
+        };
         ensure!(
-            self.repository.split('/').count() == 2,
-            "field `repository`: expected `owner/name`, got `{}`",
+            matches!(self.repository.split_once('/'), Some((owner, name)) if part_ok(owner) && part_ok(name)),
+            "field `repository`: expected `owner/name` of letters, digits, `.`, `_` and `-`, got `{}`",
             self.repository
         );
         ensure!(
@@ -123,11 +147,31 @@ impl Manifest {
             self.class != Class::Excluded,
             "field `class`: excluded models are kept out of the registry"
         );
+        ensure!(
+            !(self.license.gated && self.class == Class::Default),
+            "field `class`: a gated model must be `experimental`, not `default`"
+        );
+        for backend in &self.backends {
+            // Joined onto the cache path: it must stay inside the repository's snapshot.
+            let file = &backend.file;
+            ensure!(
+                !file.is_empty()
+                    && !file.starts_with(['/', '\\'])
+                    && file.split(['/', '\\']).all(|c| c != ".."),
+                "field `backends.file`: expected a relative path inside the repository, got `{file}`"
+            );
+        }
         Ok(())
     }
 
     pub fn has_task(&self, task: Task) -> bool {
         self.tasks.contains(&task)
+    }
+
+    /// The backend for the platform this server runs on, if the model has run here.
+    pub fn backend_here(&self) -> Option<&Backend> {
+        let here = Platform::current()?;
+        self.backends.iter().find(|b| b.platform == here)
     }
 }
 
@@ -211,6 +255,48 @@ mod tests {
         let text = VALID.replace("5359861c739e955e79d9a303bcbc70fb988958b1", "main");
         let err = Manifest::parse(&text).unwrap_err().to_string();
         assert!(err.contains("`revision`"), "{err}");
+    }
+
+    #[test]
+    fn rejects_a_file_outside_the_repository() {
+        for file in [
+            "../../../../../.zshrc",
+            "/etc/passwd",
+            "\\\\server\\x",
+            "a/../../b",
+            "",
+        ] {
+            let text = VALID.replace("\"ggml-tiny.bin\"", &format!("{file:?}"));
+            let err = Manifest::parse(&text).unwrap_err().to_string();
+            assert!(err.contains("`backends.file`"), "{file}: {err}");
+        }
+    }
+
+    #[test]
+    fn rejects_a_repository_that_is_not_owner_and_name() {
+        for repository in ["../..", "a/..", "./b", "a/b/c", "a", "a/b c", "a/"] {
+            let text = VALID.replace("ggerganov/whisper.cpp", repository);
+            let err = Manifest::parse(&text).unwrap_err().to_string();
+            assert!(err.contains("`repository`"), "{repository}: {err}");
+        }
+    }
+
+    #[test]
+    fn rejects_a_gated_default_model() {
+        let text = VALID.replace("gated = false", "gated = true");
+        let err = Manifest::parse(&text).unwrap_err().to_string();
+        assert!(err.contains("`class`"), "{err}");
+        let text = text.replace("class = \"default\"", "class = \"experimental\"");
+        assert!(Manifest::parse(&text).is_ok());
+    }
+
+    #[test]
+    fn serves_only_the_backend_for_this_platform() {
+        for platform in ["macos-arm64", "linux-cuda", "linux-cpu"] {
+            let m = Manifest::parse(&VALID.replace("macos-arm64", platform)).unwrap();
+            let runs_here = Some(m.backends[0].platform) == Platform::current();
+            assert_eq!(m.backend_here().is_some(), runs_here, "{platform}");
+        }
     }
 
     #[test]

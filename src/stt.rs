@@ -1,5 +1,7 @@
 //! The interface every speech-to-text adapter implements, native or remote.
 
+use std::sync::atomic::AtomicBool;
+
 pub struct Transcript {
     pub text: String,
     /// ISO 639-1 code: the requested language, or the one the model detected.
@@ -19,6 +21,12 @@ pub struct Segment {
 /// `tokio::task::spawn_blocking`.
 pub trait SpeechToText: Send + Sync {
     /// Transcribe 16 kHz mono audio. `language` is an ISO 639-1 code; `None` lets the
-    /// model detect it.
-    fn transcribe(&self, samples: &[f32], language: Option<&str>) -> anyhow::Result<Transcript>;
+    /// model detect it. Once `cancel` is set the adapter stops as soon as it can and
+    /// returns an error.
+    fn transcribe(
+        &self,
+        samples: &[f32],
+        language: Option<&str>,
+        cancel: &AtomicBool,
+    ) -> anyhow::Result<Transcript>;
 }

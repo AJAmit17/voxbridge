@@ -9,6 +9,7 @@ Fixture `fixtures/jfk.wav`: John F. Kennedy's 1961 inaugural address (public dom
 the `samples/jfk.wav` clip shipped by github.com/ggml-org/whisper.cpp.
 """
 
+import io
 import json
 import os
 import socket
@@ -17,6 +18,7 @@ import time
 import tomllib
 import urllib.error
 import urllib.request
+import wave
 from collections.abc import Iterator
 from pathlib import Path
 
@@ -133,12 +135,32 @@ def test_unknown_model_is_404(client: openai.OpenAI) -> None:
         client.audio.transcriptions.create(model="no-such-model", file=f)
 
 
+def wav_16k_mono(n_samples: int) -> bytes:
+    buffer = io.BytesIO()
+    with wave.open(buffer, "wb") as w:
+        w.setnchannels(1)
+        w.setsampwidth(2)
+        w.setframerate(16_000)
+        w.writeframes(b"\0\0" * n_samples)
+    return buffer.getvalue()
+
+
+@pytest.mark.parametrize("n_samples", [0, 1])
+def test_too_short_audio_is_400(client: openai.OpenAI, n_samples: int) -> None:
+    # A 500 would make the client retry; too-short audio is the client's mistake.
+    with pytest.raises(openai.BadRequestError):
+        client.audio.transcriptions.create(
+            model=STT_MODELS[0], file=("short.wav", wav_16k_mono(n_samples))
+        )
+
+
 def test_models_lists_every_manifest(server: str) -> None:
     manifests = {
         tomllib.loads(p.read_text())["id"] for p in (REPO / "models").glob("*.toml")
     }
     listed = get_json(f"{server}/v1/audio/models")["data"]
     assert {m["id"] for m in listed} == manifests
+    assert all(m["available"] for m in listed if m["id"] in STT_MODELS)
     for model in listed:
         assert set(model) >= {
             "id",
@@ -147,5 +169,8 @@ def test_models_lists_every_manifest(server: str) -> None:
             "capabilities",
             "license",
             "class",
+            "limits",
+            "backends",
+            "available",
             "loaded",
         }

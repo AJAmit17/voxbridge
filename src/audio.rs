@@ -1,22 +1,25 @@
 //! Turn an uploaded audio file into the 16 kHz mono samples the models take.
 
 use std::fmt;
-use std::io::{Cursor, ErrorKind, Read, Write};
+use std::io::{self, Cursor, ErrorKind, Read, Write};
 use std::process::{Child, Command, ExitStatus, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use crate::INPUT_SAMPLE_RATE;
 
-/// Longest audio accepted, in seconds: about 460 MB of decoded samples.
-const MAX_AUDIO_S: u64 = 2 * 60 * 60;
+/// Longest audio accepted: 30 minutes, about 115 MB of decoded samples.
+const MAX_SAMPLES: usize = 30 * 60 * INPUT_SAMPLE_RATE as usize;
+
+/// Shortest audio accepted: 0.1 s. Less is a client mistake, not a transcription.
+const MIN_SAMPLES: usize = INPUT_SAMPLE_RATE as usize / 10;
 
 /// A decode that runs longer than this is ended. Decoding the largest upload takes a few
 /// seconds; a stalled or adversarial file must not hold a process open.
 const DECODE_TIMEOUT: Duration = Duration::from_secs(60);
 
-/// The upload is untrusted. A playlist or concat script inside it could name URLs or local
-/// files for ffmpeg to open; the whitelist leaves ffmpeg nothing but its own pipes.
-const RESTRICT: [&str; 3] = ["-nostdin", "-protocol_whitelist", "pipe"];
+/// How much of ffmpeg's stderr is kept for the log; the rest is read and dropped.
+const STDERR_KEPT: u64 = 4096;
 
 #[derive(Debug)]
 pub enum AudioError {
@@ -24,8 +27,11 @@ pub enum AudioError {
     FfmpegMissing,
     /// ffmpeg failed or timed out. Its message goes to the server log, not the client.
     Undecodable,
+    TooShort,
     TooLong,
-    Io(std::io::Error),
+    /// The caller cancelled the decode; ffmpeg was ended.
+    Cancelled,
+    Io(io::Error),
 }
 
 impl fmt::Display for AudioError {
@@ -37,7 +43,9 @@ impl fmt::Display for AudioError {
                  install it or send 16 kHz mono WAV"
             ),
             Self::Undecodable => write!(f, "could not decode the audio file"),
-            Self::TooLong => write!(f, "audio is longer than {} hours", MAX_AUDIO_S / 3600),
+            Self::TooShort => write!(f, "audio is shorter than 0.1 seconds"),
+            Self::TooLong => write!(f, "audio is longer than 30 minutes"),
+            Self::Cancelled => write!(f, "decoding was cancelled"),
             Self::Io(e) => write!(f, "decoding audio: {e}"),
         }
     }
@@ -45,12 +53,20 @@ impl fmt::Display for AudioError {
 
 impl std::error::Error for AudioError {}
 
-/// Decode any audio file to 16 kHz mono `f32` samples. Blocks: it may run a subprocess.
-pub fn decode(file: &[u8]) -> Result<Vec<f32>, AudioError> {
-    match read_wav_16k_mono(file) {
-        Some(samples) => Ok(samples),
-        None => ffmpeg(file),
+/// Decode any audio file to 16 kHz mono `f32` samples. Blocks: it may run a subprocess,
+/// which is ended as soon as `cancel` is set.
+pub fn decode(file: &[u8], cancel: &AtomicBool) -> Result<Vec<f32>, AudioError> {
+    let samples = match read_wav_16k_mono(file) {
+        Some(samples) => samples,
+        None => run_decoder(ffmpeg_command(), file, cancel, DECODE_TIMEOUT)?,
+    };
+    if samples.len() < MIN_SAMPLES {
+        return Err(AudioError::TooShort);
     }
+    if samples.len() > MAX_SAMPLES {
+        return Err(AudioError::TooLong);
+    }
+    Ok(samples)
 }
 
 /// `None` unless `file` is a WAV that is already 16 kHz mono.
@@ -76,13 +92,36 @@ fn read_wav_16k_mono(file: &[u8]) -> Option<Vec<f32>> {
 // Simplification: one ffmpeg process per request, fed through a pipe. Pipes also mean an
 // MP4/M4A whose index sits at the end of the file cannot be read. Replace with an
 // in-process decoder when per-request process start-up shows up in latency measurements.
-fn ffmpeg(file: &[u8]) -> Result<Vec<f32>, AudioError> {
-    let rate = INPUT_SAMPLE_RATE.to_string();
-    let mut child = Command::new("ffmpeg")
-        .args(["-hide_banner", "-loglevel", "error"])
-        .args(RESTRICT)
+fn ffmpeg_command() -> Command {
+    let mut command = Command::new("ffmpeg");
+    command
+        .args(["-nostdin", "-hide_banner", "-loglevel", "error"])
+        // The upload is untrusted. A playlist, concat script or SDP inside it could name
+        // URLs or local files for ffmpeg to open; this leaves it nothing but its own pipes.
+        .args(["-protocol_whitelist", "pipe"])
         .args(["-i", "pipe:0"])
-        .args(["-f", "f32le", "-ac", "1", "-ar", &rate, "pipe:1"])
+        .args(["-f", "f32le", "-ac", "1", "-ar"])
+        .arg(INPUT_SAMPLE_RATE.to_string())
+        .arg("pipe:1");
+    command
+}
+
+/// How a decoder process ended.
+enum Ended {
+    Exited(ExitStatus),
+    TimedOut,
+    Cancelled,
+}
+
+/// Run `command` with `file` on its stdin, reading little-endian `f32` samples from its
+/// stdout. The process is killed and reaped on timeout or cancellation.
+fn run_decoder(
+    mut command: Command,
+    file: &[u8],
+    cancel: &AtomicBool,
+    timeout: Duration,
+) -> Result<Vec<f32>, AudioError> {
+    let mut child = command
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -95,73 +134,91 @@ fn ffmpeg(file: &[u8]) -> Result<Vec<f32>, AudioError> {
     let mut stdin = child.stdin.take().expect("stdin is piped");
     let stdout = child.stdout.take().expect("stdout is piped");
     let mut stderr = child.stderr.take().expect("stderr is piped");
-    let max_bytes = MAX_AUDIO_S * u64::from(INPUT_SAMPLE_RATE) * 4;
-    let (status, output, messages) = std::thread::scope(|scope| {
+    let (ended, samples, messages) = std::thread::scope(|scope| {
         // Each pipe gets its own thread so none fills while another is waited on. A write
-        // error means ffmpeg stopped reading; its exit status says why. The output reader
-        // stops one byte past the limit, which closes the pipe and ends ffmpeg.
+        // error means the decoder stopped reading; how it ended says why.
         scope.spawn(move || {
             let _ = stdin.write_all(file);
         });
-        let output = scope.spawn(move || {
-            let mut bytes = Vec::new();
-            stdout
-                .take(max_bytes + 1)
-                .read_to_end(&mut bytes)
-                .map(|_| bytes)
-        });
+        let samples = scope.spawn(move || read_samples(stdout, MAX_SAMPLES));
         let messages = scope.spawn(move || {
-            let mut bytes = Vec::new();
-            let _ = stderr.read_to_end(&mut bytes);
-            String::from_utf8_lossy(&bytes).trim().to_owned()
+            let mut kept = Vec::new();
+            let _ = (&mut stderr).take(STDERR_KEPT).read_to_end(&mut kept);
+            let _ = io::copy(&mut stderr, &mut io::sink());
+            String::from_utf8_lossy(&kept).trim().to_owned()
         });
-        let status = wait_or_kill(&mut child, DECODE_TIMEOUT);
-        if status.is_err() {
-            // Waiting itself failed; end ffmpeg anyway so the readers above finish.
+        let ended = wait_or_kill(&mut child, timeout, cancel);
+        if ended.is_err() {
+            // Waiting itself failed; end the process anyway so the readers above finish.
             let _ = child.kill();
             let _ = child.wait();
         }
-        let output = output.join().expect("reader does not panic");
+        let samples = samples.join().expect("reader does not panic");
         let messages = messages.join().expect("reader does not panic");
-        (status, output, messages)
+        (ended, samples, messages)
     });
-    let output = output.map_err(AudioError::Io)?;
 
-    if output.len() as u64 > max_bytes {
-        return Err(AudioError::TooLong);
-    }
-    match status.map_err(AudioError::Io)? {
-        Some(status) if status.success() && !output.is_empty() => {}
-        Some(status) => {
-            eprintln!("ffmpeg could not decode an upload ({status}): {messages}");
-            return Err(AudioError::Undecodable);
+    // Debug formatting keeps the decoder's (client-influenced) text on one log line.
+    match ended.map_err(AudioError::Io)? {
+        Ended::Cancelled => Err(AudioError::Cancelled),
+        Ended::TimedOut => {
+            eprintln!("decoder killed after {timeout:?}: {messages:?}");
+            Err(AudioError::Undecodable)
         }
-        None => {
-            eprintln!("ffmpeg killed after {DECODE_TIMEOUT:?} decoding an upload: {messages}");
-            return Err(AudioError::Undecodable);
-        }
+        Ended::Exited(status) => match samples.map_err(AudioError::Io)? {
+            // Stopped reading at the limit; the decoder then failed on its closed pipe.
+            None => Err(AudioError::TooLong),
+            Some(samples) if status.success() => Ok(samples),
+            Some(_) => {
+                eprintln!("decoder failed ({status}): {messages:?}");
+                Err(AudioError::Undecodable)
+            }
+        },
     }
-    Ok(output
-        .as_chunks::<4>()
-        .0
-        .iter()
-        .map(|b| f32::from_le_bytes(*b))
-        .collect())
 }
 
-/// Wait for `child` to exit; past `timeout`, kill and reap it and return `None`.
-fn wait_or_kill(child: &mut Child, timeout: Duration) -> std::io::Result<Option<ExitStatus>> {
+/// Read little-endian `f32` samples as they arrive. `None` once there are more than
+/// `max` of them; returning drops `pipe`, which ends the writer.
+fn read_samples(mut pipe: impl Read, max: usize) -> io::Result<Option<Vec<f32>>> {
+    let mut samples = Vec::new();
+    let mut buffer = [0_u8; 64 * 1024];
+    let mut carried = 0;
+    loop {
+        let read = match pipe.read(&mut buffer[carried..]) {
+            Ok(0) => return Ok(Some(samples)),
+            Ok(read) => read,
+            Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        };
+        let filled = carried + read;
+        let (whole, rest) = buffer[..filled].as_chunks::<4>();
+        samples.extend(whole.iter().map(|b| f32::from_le_bytes(*b)));
+        if samples.len() > max {
+            return Ok(None);
+        }
+        carried = rest.len();
+        buffer.copy_within(filled - carried..filled, 0);
+    }
+}
+
+/// Wait for `child` to exit. On timeout or cancellation, kill and reap it.
+fn wait_or_kill(child: &mut Child, timeout: Duration, cancel: &AtomicBool) -> io::Result<Ended> {
     let deadline = Instant::now() + timeout;
     loop {
         if let Some(status) = child.try_wait()? {
-            return Ok(Some(status));
+            return Ok(Ended::Exited(status));
         }
-        if Instant::now() >= deadline {
-            child.kill()?;
-            child.wait()?;
-            return Ok(None);
-        }
-        std::thread::sleep(Duration::from_millis(5));
+        let ended = if cancel.load(Ordering::Relaxed) {
+            Ended::Cancelled
+        } else if Instant::now() >= deadline {
+            Ended::TimedOut
+        } else {
+            std::thread::sleep(Duration::from_millis(5));
+            continue;
+        };
+        child.kill()?;
+        child.wait()?;
+        return Ok(ended);
     }
 }
 
@@ -200,11 +257,15 @@ mod tests {
         (samples.iter().map(|s| s * s).sum::<f32>() / samples.len() as f32).sqrt()
     }
 
+    fn not_cancelled() -> AtomicBool {
+        AtomicBool::new(false)
+    }
+
     #[test]
     fn reads_16k_mono_wav_directly() {
         let file = tone(16_000);
         assert!(read_wav_16k_mono(&file).is_some());
-        let samples = decode(&file).unwrap();
+        let samples = decode(&file, &not_cancelled()).unwrap();
         assert_eq!(samples.len(), 16_000);
         assert!((rms(&samples) - 0.354).abs() < 0.01);
     }
@@ -216,7 +277,7 @@ mod tests {
             read_wav_16k_mono(&file).is_none(),
             "must take the ffmpeg path"
         );
-        let samples = decode(&file).unwrap();
+        let samples = decode(&file, &not_cancelled()).unwrap();
         // One second of audio, give or take the resampler's edge.
         assert!(
             (15_900..=16_100).contains(&samples.len()),
@@ -228,8 +289,41 @@ mod tests {
 
     #[test]
     fn rejects_bytes_that_are_not_audio() {
-        let err = decode(b"definitely not audio").unwrap_err();
+        let err = decode(b"definitely not audio", &not_cancelled()).unwrap_err();
         assert!(matches!(err, AudioError::Undecodable), "{err}");
+    }
+
+    #[test]
+    fn rejects_audio_shorter_than_a_tenth_of_a_second() {
+        for file in [
+            wav(16_000, std::iter::empty()),
+            wav(16_000, std::iter::once(1000)),
+            wav(44_100, std::iter::once(1000)),
+            wav(16_000, std::iter::repeat_n(0, 1599)),
+        ] {
+            let err = decode(&file, &not_cancelled()).unwrap_err();
+            assert!(matches!(err, AudioError::TooShort), "{err}");
+        }
+        assert!(decode(&wav(16_000, std::iter::repeat_n(0, 1600)), &not_cancelled()).is_ok());
+    }
+
+    #[test]
+    fn reads_samples_split_across_reads() {
+        // A reader that hands out 3 bytes at a time, so samples straddle reads.
+        struct Trickle(Cursor<Vec<u8>>);
+        impl Read for Trickle {
+            fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+                let n = buf.len().min(3);
+                self.0.read(&mut buf[..n])
+            }
+        }
+        let bytes: Vec<u8> = [0.5_f32, -0.25, 1.0]
+            .iter()
+            .flat_map(|s| s.to_le_bytes())
+            .collect();
+        let read = read_samples(Trickle(Cursor::new(bytes.clone())), 10).unwrap();
+        assert_eq!(read, Some(vec![0.5, -0.25, 1.0]));
+        assert_eq!(read_samples(Cursor::new(bytes), 2).unwrap(), None);
     }
 
     #[test]
@@ -245,7 +339,10 @@ mod tests {
             format!("ffconcat version 1.0\nfile '{target}'\n"),
             "ffconcat version 1.0\nfile 'secret.wav'\n".to_owned(),
         ];
-        let results: Vec<_> = playlists.iter().map(|p| decode(p.as_bytes())).collect();
+        let results: Vec<_> = playlists
+            .iter()
+            .map(|p| decode(p.as_bytes(), &not_cancelled()))
+            .collect();
         std::fs::remove_dir_all(&dir).unwrap();
         for (playlist, result) in playlists.iter().zip(results) {
             assert!(
@@ -255,38 +352,91 @@ mod tests {
         }
     }
 
-    /// The playlists above already fail on ffmpeg 9 for other reasons (no file name to
-    /// detect HLS by; concat's safe mode). This checks the whitelist itself holds.
+    /// An SDP description makes ffmpeg open RTP. ffmpeg's own default whitelist for it is
+    /// `crypto,data`; with the shipped command it must be `pipe`.
     #[test]
-    fn the_restriction_blocks_files() {
-        let path =
-            std::env::temp_dir().join(format!("voxbridge-restrict-{}.wav", std::process::id()));
-        std::fs::write(&path, tone(44_100)).unwrap();
-        let output = Command::new("ffmpeg")
-            .args(RESTRICT)
-            .arg("-i")
-            .arg(&path)
-            .args(["-f", "f32le", "pipe:1"])
-            .output()
+    fn the_shipped_command_allows_only_pipes() {
+        let sdp = "v=0\no=- 0 0 IN IP4 127.0.0.1\ns=x\nc=IN IP4 127.0.0.1\nt=0 0\n\
+                   m=audio 47999 RTP/AVP 0\n";
+        let mut child = ffmpeg_command()
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .spawn()
             .unwrap();
-        std::fs::remove_file(&path).unwrap();
-        assert!(!output.status.success());
-        assert!(output.stdout.is_empty());
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(sdp.as_bytes())
+            .unwrap();
+        let output = child.wait_with_output().unwrap();
         let stderr = String::from_utf8_lossy(&output.stderr);
-        assert!(stderr.contains("not on whitelist"), "{stderr}");
+        assert!(!output.status.success());
+        assert!(stderr.contains("not on whitelist 'pipe'"), "{stderr}");
     }
 
-    #[test]
-    fn a_decode_past_its_time_is_killed() {
-        let mut child = Command::new("sleep").arg("30").spawn().unwrap();
+    /// A stand-in decoder that records its process id, then hangs.
+    #[cfg(unix)]
+    fn hanging_decoder(pid_file: &std::path::Path) -> Command {
+        let mut command = Command::new("sh");
+        command
+            .arg("-c")
+            .arg(r#"echo $$ > "$0"; exec sleep 30"#)
+            .arg(pid_file);
+        command
+    }
+
+    /// `kill -0` succeeds for a live or unreaped (zombie) process, fails once it is reaped.
+    #[cfg(unix)]
+    fn process_exists(pid: &str) -> bool {
+        Command::new("kill")
+            .args(["-0", pid])
+            .stderr(Stdio::null())
+            .status()
+            .unwrap()
+            .success()
+    }
+
+    #[cfg(unix)]
+    fn run_hanging_decoder(name: &str, timeout: Duration, cancel: &AtomicBool) -> AudioError {
+        let pid_file =
+            std::env::temp_dir().join(format!("voxbridge-{name}-{}", std::process::id()));
         let started = Instant::now();
+        let err = run_decoder(hanging_decoder(&pid_file), b"", cancel, timeout).unwrap_err();
         assert!(
-            wait_or_kill(&mut child, Duration::from_millis(100))
-                .unwrap()
-                .is_none()
+            started.elapsed() < Duration::from_secs(5),
+            "{:?}",
+            started.elapsed()
         );
-        assert!(started.elapsed() < Duration::from_secs(5));
-        // Reaped: the exit status is already collected.
-        assert!(child.try_wait().unwrap().is_some());
+        let pid = std::fs::read_to_string(&pid_file).unwrap();
+        std::fs::remove_file(&pid_file).unwrap();
+        let pid = pid.trim();
+        assert!(
+            !process_exists(pid),
+            "decoder {pid} was not killed and reaped"
+        );
+        err
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_decode_past_its_time_is_killed_and_reaped() {
+        let err = run_hanging_decoder("timeout", Duration::from_millis(300), &not_cancelled());
+        assert!(matches!(err, AudioError::Undecodable), "{err}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_cancelled_decode_is_killed_and_reaped() {
+        let cancel = AtomicBool::new(false);
+        let err = std::thread::scope(|scope| {
+            scope.spawn(|| {
+                std::thread::sleep(Duration::from_millis(300));
+                cancel.store(true, Ordering::Relaxed);
+            });
+            run_hanging_decoder("cancel", Duration::from_secs(60), &cancel)
+        });
+        assert!(matches!(err, AudioError::Cancelled), "{err}");
     }
 }
