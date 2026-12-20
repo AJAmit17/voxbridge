@@ -530,6 +530,11 @@ mod tests {
         assert_eq!(maya.backends[0].runtime, Runtime::Worker);
         assert_eq!(maya.requires[0].name, "codec");
         assert_eq!(maya.requires[0].license, "CC-BY-4.0");
+        let parler = registry.get("indic-parler-tts").unwrap();
+        assert_eq!(parler.class, Class::Experimental);
+        assert_eq!(parler.sample_rate, 44_100);
+        assert_eq!(parler.capabilities["instructions"], Mark::Native);
+        assert_eq!(parler.requires[0].name, "description_tokenizer");
     }
 
     #[test]

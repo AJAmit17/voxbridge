@@ -12,6 +12,10 @@ Licenses of the other Rust crates are recorded in each crate's metadata; `cargo 
 ## Python packages used by workers
 
 - **mlx-audio** — MIT License.
+- **parler-tts** — Apache License 2.0, Copyright The HuggingFace Team (github.com/huggingface/parler-tts, commit `d108732cd57788ec86bc857d99a6cabd66663d68`).
+- **Transformers** — Apache License 2.0, Copyright The HuggingFace Team.
+- **PyTorch** — BSD-3-Clause, with bundled components under the licenses its package metadata lists (Apache-2.0, BSD-2-Clause, BSL-1.0, ISC, MIT, Zlib).
+- **descript-audio-codec** and **descript-audiotools** — MIT License, Copyright (c) 2023-present, Descript. parler-tts imports them; the codec that decodes Indic Parler-TTS's audio is Transformers' implementation.
 
 ## Models
 
@@ -26,3 +30,10 @@ Maya 2 Native by Maya Research, Apache-2.0 (code and weights). To speak, it deco
 ### IndicConformer 600M multilingual (`indic-conformer-600m`)
 
 IndicConformer 600M multilingual by AI4Bharat, MIT (code and weights; the Hugging Face card's text and metadata, as the repository has no LICENSE file), gated on Hugging Face. VoxBridge loads the encoder and CTC decoder graphs, the encoder's external weight files, `vocab.json` and `language_masks.json` from `ai4bharat/indic-conformer-600m-multilingual` at revision `2a77d305038dfc502fd9464e7d028b90381976cb`, unmodified. Its audio front end is a Rust reimplementation of the repository's `assets/preprocessor.ts`. No file it loads carries terms of its own; the card points to AI4Bharat's IndicVoices repository for the tokenizers behind `vocab.json`.
+
+### Indic Parler-TTS (`indic-parler-tts`)
+
+Indic Parler-TTS by AI4Bharat and Hugging Face, Apache-2.0 (weights: the Hugging Face card's text and metadata; code: the parler-tts library above), gated on Hugging Face. VoxBridge loads its checkpoint and prompt tokenizer from `ai4bharat/indic-parler-tts` at revision `660bc53c64ae83150613264111708a0465211237`, unmodified. Two components carry terms of their own:
+
+- **DAC 44 kHz codec weights** — MIT License, Copyright (c) 2023-present, Descript (github.com/descriptinc/descript-audio-codec: "Weights are released as part of this repo under MIT license"). They are inside the checkpoint above, which decodes its audio with them.
+- **Flan-T5 tokenizer** — Apache License 2.0, by Google (card metadata of `google/flan-t5-large`). The worker loads only its tokenizer files from `google/flan-t5-large` at revision `0613663d0d48ea86ba8cb3d7a44f0f65dc596a2a`, unmodified, to read voice descriptions; the text encoder's weights are in the checkpoint.

@@ -311,7 +311,7 @@ PROCESSES_AND_MEMORY = dict(
     key="mem", name="4. Processes and memory", w=3080, h=1520,
     items=[
         T("h1", 40, 24, "Processes and memory: a Mac with 24 GB", 28),
-        T("h2", 40, 70, "Every size here is an estimate, to be replaced by measurements.", 18),
+        T("h2", 40, 70, "Sizes are estimates, to be replaced by measurements, unless marked measured.", 18),
 
         G("core", 40, 160, 800, 820, "core", "Rust core process"),
         B("core_sw", 80, 220, 720, 100, "core", "Gateway, session manager, router, registry,\nhardware detector, audio, worker adapter"),
@@ -326,7 +326,7 @@ PROCESSES_AND_MEMORY = dict(
         G("w2", 1180, 420, 700, 220, "worker", "Worker process 2: mlx-audio server"),
         B("qwen", 1210, 480, 640, 120, "worker", "Qwen3-TTS, 6-bit\n~3.9 GB (estimate)"),
         G("w3", 1180, 680, 700, 220, "worker", "Worker process 3: PyTorch worker"),
-        B("parler", 1210, 740, 640, 120, "worker", "Indic Parler-TTS\nsize: to be measured"),
+        B("parler", 1210, 740, 640, 120, "worker", "Indic Parler-TTS, f32\n~7.6 GB (measured, 24 s of speech)"),
 
         A("super", "w1", "OS: start / end\nthis process", s="r", e="l", sf=0.2, ep=270),
         A("super", "w2", "OS: start / end\nthis process", s="r", e="l", sf=0.5, ep=530),
@@ -335,7 +335,7 @@ PROCESSES_AND_MEMORY = dict(
         G("budget", 2000, 160, 1000, 330, "ext", "Memory budget: 24 GB machine"),
         B("b_models", 2030, 220, 540, 120, "ext", "Models: about 14 GB"),
         B("b_rest", 2590, 220, 380, 120, "ext", "The rest, ~10 GB:\nOS and other apps"),
-        T("b_sum", 2030, 370, "Loaded in this example: 1.6 + 0.6 + 3.3 + 3.9\n= ~9.4 GB, plus Indic Parler-TTS (to be measured)", 16),
+        T("b_sum", 2030, 370, "Loaded in this example: 1.6 + 0.6 + 3.3 + 3.9\n= ~9.4 GB; Indic Parler-TTS (7.6 GB) does not fit\nbeside them, so a least-recently-used one is ended", 16),
 
         T("u_head", 2000, 540, "Unload path", 22),
         B("u1", 2200, 590, 600, 90, "core", "A request needs a model whose\nworker process is not running"),

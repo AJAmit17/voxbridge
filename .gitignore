@@ -3,6 +3,8 @@
 
 # Python
 .venv/
+# A worker's own environment, such as python/.venv-parler
+.venv-*/
 __pycache__/
 *.pyc
 .ruff_cache/
