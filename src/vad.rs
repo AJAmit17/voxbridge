@@ -14,6 +14,14 @@ const CONTEXT: usize = 64;
 
 const STATE_SHAPE: [usize; 3] = [2, 1, 128];
 
+/// Something that says how likely a frame of audio is to be speech. Live sessions run Silero;
+/// their tests run a stand-in.
+pub trait Detector: Send {
+    /// Probability, 0 to 1, that this frame of 16 kHz mono audio, which follows the last one
+    /// given, contains speech.
+    fn speech_probability(&mut self, frame: &[f32; FRAME]) -> anyhow::Result<f32>;
+}
+
 pub struct Silero {
     session: Session,
     state: Vec<f32>,
@@ -24,7 +32,15 @@ impl Silero {
     /// `environment` is ONNX Runtime's process-wide handle; create one and share it.
     pub fn new(environment: &Environment, model: impl AsRef<Path>) -> ort::Result<Self> {
         Ok(Self {
-            session: Session::builder(environment)?.commit_from_file(model)?,
+            // One thread on the CPU: each live session runs its own detector on 32 ms frames, so
+            // a pool of threads per session would only multiply threads. `ort`'s default device
+            // policy would register CoreML on macOS builds with that feature.
+            session: Session::builder(environment)?
+                .with_auto_device(ort::session::builder::AutoDevicePolicy::PreferCPU)
+                .map_err(ort::Error::<()>::from)?
+                .with_intra_threads(1)
+                .map_err(ort::Error::<()>::from)?
+                .commit_from_file(model)?,
             state: vec![0.0; STATE_SHAPE.iter().product()],
             context: [0.0; CONTEXT],
         })
@@ -53,6 +69,12 @@ impl Silero {
 
         self.state = outputs["stateN"].try_extract_tensor::<f32>()?.1.to_vec();
         Ok(outputs["output"].try_extract_tensor::<f32>()?.1[0])
+    }
+}
+
+impl Detector for Silero {
+    fn speech_probability(&mut self, frame: &[f32; FRAME]) -> anyhow::Result<f32> {
+        Ok(Silero::speech_probability(self, frame)?)
     }
 }
 

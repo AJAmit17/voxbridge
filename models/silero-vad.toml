@@ -1,0 +1,33 @@
+id = "silero-vad"
+# ONNX Community's copy of Silero VAD's ONNX graph, uploaded 2024-07 (Silero VAD v5). Its inputs and outputs
+# (`input`, `state`, `sr` to `output`, `stateN`) are those of the upstream silero_vad.onnx.
+repository = "onnx-community/silero-vad"
+revision = "e71cae966052b992a7eca6b17738916ce0eca4ec"
+class = "default"
+tasks = ["vad"]
+limits = [
+    "Used by live sessions (WS /v1/realtime) to find where each utterance ends; it cannot be asked for by name.",
+    "16 kHz audio in 32 ms frames; live sessions resample the 24 kHz input first.",
+    "Each live session loads its own copy (one CPU thread), outside the memory budget; the session limit bounds them.",
+]
+
+# code and weights: the LICENSE file of github.com/snakers4/silero-vad (MIT, Copyright (c) 2020-present Silero Team),
+# repeated as the LICENSE file of onnx-community/silero-vad at this revision, whose card metadata says `mit`.
+# A badge in the upstream README says CC BY-NC; the LICENSE file governs. Not gated.
+[license]
+code = "MIT"
+weights = "MIT"
+gated = false
+
+[[backends]]
+platform = "macos-arm64"
+runtime = "onnxruntime"
+quantization = "f32"
+files = ["onnx/model.onnx"]
+
+# Measured 2026-12-20 on an Apple M5 with 24 GB, release build with `--features metal`: the server
+# process's footprint (footprint(1)) grew from 4.3 MB to 22 MB when the first live session opened,
+# with the model already cached; that includes starting ONNX Runtime. Each further session added
+# about 1 MB (four sessions, one sample each).
+[backends.measured]
+footprint_mb = 18
