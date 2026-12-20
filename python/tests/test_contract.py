@@ -94,6 +94,12 @@ def standin_server(
     binary: Path, tmp_path_factory: pytest.TempPathFactory
 ) -> Iterator[str]:
     """Base URL of a running server whose one model is the stand-in worker, speaking for 2 s."""
+    yield from serve(binary, standin_models(tmp_path_factory), tmp_path_factory)
+
+
+def standin_models(tmp_path_factory: pytest.TempPathFactory) -> Path:
+    """A models directory whose one model is the stand-in worker, which writes its process ids
+    and its child's to `standin.pids` beside the directory."""
     models = tmp_path_factory.mktemp("standin") / "models"
     models.mkdir()
     here = {
@@ -127,7 +133,7 @@ def standin_server(
         measured = {{ footprint_mb = 10 }}
         """
     )
-    yield from serve(binary, models, tmp_path_factory)
+    return models
 
 
 def serve(
@@ -580,6 +586,40 @@ def test_worker_exits_when_the_core_dies(model: str) -> None:
             os.killpg(worker.pid, signal.SIGKILL)
         except ProcessLookupError:
             pass
+
+
+def test_a_worker_exits_when_the_server_is_killed(
+    binary: Path, tmp_path_factory: pytest.TempPathFactory
+) -> None:
+    """The guarantee above for the stand-in, started by a real server that is then killed with
+    SIGKILL, so it cannot end the worker itself."""
+    models = standin_models(tmp_path_factory)
+    server = serve(binary, models, tmp_path_factory)
+    base = next(server)
+    try:
+        openai.OpenAI(base_url=f"{base}/v1", api_key="unused").audio.speech.create(
+            **speech_request(STANDIN), response_format="pcm"
+        )
+        worker, child = map(int, (models.parent / "standin.pids").read_text().split())
+        ps = ["ps", "-o", "ppid=", "-p", str(worker)]
+        core = int(subprocess.run(ps, capture_output=True, check=True).stdout)
+        assert core not in (1, os.getpid())
+        os.kill(core, signal.SIGKILL)
+        deadline = time.monotonic() + 5
+        while any(exists(pid) for pid in (worker, child)):
+            assert time.monotonic() < deadline, "the worker outlived the server"
+            time.sleep(0.1)
+    finally:
+        server.close()
+
+
+def exists(pid: int) -> bool:
+    """Whether `pid` is running or not yet reaped."""
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    return True
 
 
 def test_models_lists_every_manifest(server: str) -> None:
