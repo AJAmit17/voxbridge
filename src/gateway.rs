@@ -284,19 +284,31 @@ async fn recording(
             retry_after: false,
         });
     }
+    let (shortest, longest) = seconds;
     let cancel = CancelOnDrop(Arc::new(AtomicBool::new(false)));
     let flag = cancel.0.clone();
-    let samples =
-        tokio::task::spawn_blocking(move || audio::decode_at(&bytes, voices::SAMPLE_RATE, &flag))
-            .await
-            .map_err(ApiError::internal)?
-            .map_err(|e| ApiError {
-                param: Some(field),
-                ..ApiError::from(e)
-            })?;
+    // Decoding stops a second past the longest allowed, not at the 30 minutes a transcription
+    // may run to: a small, low-bitrate file must not unpack into hundreds of megabytes.
+    let most = longest as usize + 1;
+    let decoded = tokio::task::spawn_blocking(move || {
+        audio::decode_at(&bytes, voices::SAMPLE_RATE, most, &flag)
+    })
+    .await
+    .map_err(ApiError::internal)?;
     drop(cancel);
+    let samples = match decoded {
+        Err(AudioError::TooLong(_)) => {
+            return Err(ApiError::invalid(
+                field,
+                format!("`{field}` is longer than {longest} seconds"),
+            ));
+        }
+        decoded => decoded.map_err(|e| ApiError {
+            param: Some(field),
+            ..ApiError::from(e)
+        })?,
+    };
     let duration = samples.len() as f64 / f64::from(voices::SAMPLE_RATE);
-    let (shortest, longest) = seconds;
     if !(shortest..=longest).contains(&duration) {
         return Err(ApiError::invalid(
             field,
@@ -1309,7 +1321,8 @@ impl From<AudioError> for ApiError {
             // Cancelled only happens once the client is gone and never sees the reply.
             AudioError::Undecodable
             | AudioError::TooShort
-            | AudioError::TooLong
+            | AudioError::TooLong(_)
+            | AudioError::NotFinite
             | AudioError::Cancelled => StatusCode::BAD_REQUEST,
         };
         Self {
@@ -2611,6 +2624,42 @@ mod tests {
         let over = vec![0_u8; MAX_RECORDING_BYTES + 1];
         let (status, _) = consent_with(b"Asha", b"en", &over).await;
         assert_eq!(status, StatusCode::PAYLOAD_TOO_LARGE);
+        // Twenty minutes in 9.6 MB: refused by the decoder at 61 s, not once it is all unpacked
+        // (the message is the decoder's limit, not the duration check after it).
+        let spec = hound::WavSpec {
+            channels: 1,
+            sample_rate: 8000,
+            bits_per_sample: 8,
+            sample_format: hound::SampleFormat::Int,
+        };
+        let mut long = std::io::Cursor::new(Vec::new());
+        let mut writer = hound::WavWriter::new(&mut long, spec).unwrap();
+        for i in 0..20 * 60 * 8000 {
+            writer.write_sample((i % 50) as i8 - 25).unwrap();
+        }
+        writer.finalize().unwrap();
+        let (status, body) = consent_with(b"Asha", b"en", long.get_ref()).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert_eq!(
+            body["error"]["message"],
+            "`recording` is longer than 60 seconds"
+        );
+        // NaN is not quieter than the silence threshold, nor anything else: refused at decode.
+        let spec = hound::WavSpec {
+            bits_per_sample: 32,
+            sample_format: hound::SampleFormat::Float,
+            sample_rate: voices::SAMPLE_RATE,
+            ..spec
+        };
+        let mut nan = std::io::Cursor::new(Vec::new());
+        let mut writer = hound::WavWriter::new(&mut nan, spec).unwrap();
+        for _ in 0..2 * voices::SAMPLE_RATE {
+            writer.write_sample(f32::NAN).unwrap();
+        }
+        writer.finalize().unwrap();
+        let (status, body) = consent_with(b"Asha", b"en", nan.get_ref()).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+        assert_eq!(body["error"]["param"], "recording");
 
         let consent = new_consent(&base).await;
         for (extra, param) in [

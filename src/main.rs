@@ -81,21 +81,11 @@ async fn main() -> anyhow::Result<()> {
     // Deleting a consent must delete the recording: keep the store out of Time Machine's backups.
     // Its local snapshots of the whole volume still hold what was there when each was taken.
     #[cfg(target_os = "macos")]
-    match std::process::Command::new("tmutil")
-        .arg("addexclusion")
-        .arg(&data_dir)
-        .output()
-    {
-        Ok(out) if out.status.success() => {}
-        Ok(out) => eprintln!(
-            "could not exclude {} from Time Machine: {}",
-            data_dir.display(),
-            String::from_utf8_lossy(&out.stderr).trim()
-        ),
-        Err(e) => eprintln!(
+    if let Err(e) = exclude_from_backups(&data_dir) {
+        eprintln!(
             "could not exclude {} from Time Machine: {e}",
             data_dir.display()
-        ),
+        );
     }
 
     let listener = tokio::net::TcpListener::bind(bind).await?;
@@ -130,4 +120,34 @@ async fn main() -> anyhow::Result<()> {
     // cut off; their tasks are dropped with the runtime.
     manager.shutdown().await;
     Ok(())
+}
+
+/// Exclude `dir` from Time Machine as `tmutil addexclusion` does (which takes seconds): the
+/// attribute it sets, whose value is the property list string `com.apple.backupd`.
+#[cfg(target_os = "macos")]
+fn exclude_from_backups(dir: &std::path::Path) -> std::io::Result<()> {
+    use std::os::unix::ffi::OsStrExt;
+    const NAME: &[u8] = b"com.apple.metadata:com_apple_backup_excludeItem\0";
+    let mut value = b"bplist00\x5f\x10\x11com.apple.backupd\x08".to_vec();
+    value.extend([0, 0, 0, 0, 0, 0, 1, 1]);
+    value.extend(1_u64.to_be_bytes()); // objects
+    value.extend(0_u64.to_be_bytes()); // top object
+    value.extend(28_u64.to_be_bytes()); // offset table
+    let path = std::ffi::CString::new(dir.as_os_str().as_bytes())?;
+    // SAFETY: both strings are NUL-terminated and `value` outlives the call.
+    let set = unsafe {
+        libc::setxattr(
+            path.as_ptr(),
+            NAME.as_ptr().cast(),
+            value.as_ptr().cast(),
+            value.len(),
+            0,
+            0,
+        )
+    };
+    if set == 0 {
+        Ok(())
+    } else {
+        Err(std::io::Error::last_os_error())
+    }
 }
