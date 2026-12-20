@@ -1,5 +1,6 @@
 //! The HTTP API: OpenAI-compatible audio endpoints plus VoxBridge's registry listing.
 
+use std::net::{IpAddr, SocketAddr};
 use std::process::Stdio;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -9,8 +10,10 @@ use anyhow::{Context, anyhow, bail};
 use axum::body::{Body, Bytes};
 use axum::extract::multipart::MultipartError;
 use axum::extract::rejection::JsonRejection;
-use axum::extract::{DefaultBodyLimit, Multipart, Query, State};
-use axum::http::{StatusCode, header};
+use axum::extract::{DefaultBodyLimit, Multipart, Query, Request, State};
+use axum::http::uri::Authority;
+use axum::http::{HeaderMap, StatusCode, header};
+use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
@@ -23,6 +26,7 @@ use tokio::sync::mpsc;
 use crate::adapter::{Speech, SpeechError};
 use crate::audio::{self, AudioError};
 use crate::manager::{InUse, ModelManager, UseError};
+use crate::realtime;
 use crate::registry::{Manifest, Task};
 use crate::supervisor::StartError;
 
@@ -52,8 +56,8 @@ const STDERR_KEPT: u64 = 4096;
 /// Seconds a client told to try again should wait.
 const RETRY_AFTER_S: u64 = 10;
 
-pub fn router(models: Arc<ModelManager>) -> Router {
-    Router::new()
+pub fn router(models: Arc<ModelManager>, access: Access) -> Router {
+    let api = Router::new()
         .route("/health", get(|| async { Json(json!({"status": "ok"})) }))
         .route("/v1/audio/models", get(list_models))
         .route("/v1/audio/voices", get(list_voices))
@@ -63,7 +67,81 @@ pub fn router(models: Arc<ModelManager>) -> Router {
             post(speak).layer(DefaultBodyLimit::max(MAX_SPEECH_BODY_BYTES)),
         )
         .layer(DefaultBodyLimit::max(MAX_UPLOAD_BYTES))
-        .with_state(models)
+        .with_state(models.clone())
+        .merge(realtime::router(models, realtime::Limits::default()));
+    guard(api, access)
+}
+
+/// Who may reach the server. It has no API key, so a web page open in the user's browser could
+/// otherwise call it: browsers send cross-site multipart POSTs without asking, and never apply
+/// the same-origin policy to WebSockets. A page's requests carry `Origin`; a DNS-rebinding page
+/// reaches loopback under its own host name.
+#[derive(Clone, Debug)]
+pub struct Access {
+    /// The address the server listens on.
+    pub bound: SocketAddr,
+    /// Web page origins allowed to call the API, as browsers send them: `http://localhost:3000`.
+    pub origins: Vec<String>,
+}
+
+impl Access {
+    /// Bound beyond this machine: the operator chose to expose the server, so any host name is
+    /// accepted.
+    pub fn exposed(&self) -> bool {
+        !self.bound.ip().is_loopback()
+    }
+
+    fn check(&self, headers: &HeaderMap) -> Result<(), ApiError> {
+        // The `openai`, LiveKit and Pipecat clients send no `Origin`; browsers always do.
+        if let Some(origin) = headers.get(header::ORIGIN) {
+            let origin = origin.to_str().unwrap_or_default();
+            if !self.origins.iter().any(|o| o.eq_ignore_ascii_case(origin)) {
+                return Err(ApiError::forbidden(
+                    "origin_not_allowed",
+                    "requests from web pages are refused unless the server is started with \
+                     `--allow-origin <origin>`",
+                ));
+            }
+        }
+        if self.exposed() {
+            return Ok(());
+        }
+        // A browser always sends `Host`; a request without one is no rebinding page.
+        let Some(host) = headers.get(header::HOST) else {
+            return Ok(());
+        };
+        let local = host
+            .to_str()
+            .ok()
+            .and_then(|host| host.parse::<Authority>().ok())
+            .is_some_and(|host| {
+                let name = host.host().trim_start_matches('[').trim_end_matches(']');
+                host.port_u16().unwrap_or(80) == self.bound.port()
+                    && (name.eq_ignore_ascii_case("localhost")
+                        || name.parse::<IpAddr>().is_ok_and(|ip| ip.is_loopback()))
+            });
+        if local {
+            Ok(())
+        } else {
+            Err(ApiError::forbidden(
+                "host_not_allowed",
+                "this server answers only to `localhost` or a loopback address on its own port",
+            ))
+        }
+    }
+}
+
+/// Every route behind the `Origin` and `Host` checks of `access`.
+pub fn guard(router: Router, access: Access) -> Router {
+    router.layer(middleware::from_fn_with_state(
+        Arc::new(access),
+        async |State(access): State<Arc<Access>>, request: Request, next: Next| match access
+            .check(request.headers())
+        {
+            Ok(()) => next.run(request).await,
+            Err(error) => error.into_response(),
+        },
+    ))
 }
 
 async fn list_models(State(models): State<Arc<ModelManager>>) -> Json<Value> {
@@ -516,7 +594,7 @@ fn sse_event(event: &Value) -> Bytes {
 }
 
 /// Standard base64 with padding.
-fn base64(bytes: &[u8]) -> String {
+pub(crate) fn base64(bytes: &[u8]) -> String {
     const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
     let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
     for chunk in bytes.chunks(3) {
@@ -674,6 +752,16 @@ struct ApiError {
 }
 
 impl ApiError {
+    fn forbidden(code: &'static str, message: &str) -> Self {
+        Self {
+            status: StatusCode::FORBIDDEN,
+            message: message.to_owned(),
+            param: None,
+            code: Some(code),
+            retry_after: false,
+        }
+    }
+
     fn invalid(param: &'static str, message: impl Into<String>) -> Self {
         Self {
             status: StatusCode::BAD_REQUEST,
@@ -803,12 +891,19 @@ mod tests {
     use super::*;
     use crate::standin::{ENCODERS, Standins};
 
+    /// The one web page origin the test servers allow.
+    const ALLOWED: &str = "http://localhost:5173";
+
     /// Serve stand-in models on a free port; returns the base URL.
     async fn serve(models: Arc<ModelManager>) -> String {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let base = format!("http://{}", listener.local_addr().unwrap());
-        tokio::spawn(async move { axum::serve(listener, router(models)).await });
-        base
+        let bound = listener.local_addr().unwrap();
+        let access = Access {
+            bound,
+            origins: vec![ALLOWED.to_owned()],
+        };
+        tokio::spawn(async move { axum::serve(listener, router(models, access)).await });
+        format!("http://{bound}")
     }
 
     /// A server for stand-in models `(id, footprint_mb, stand-in arguments)`, budget 100 MB.
@@ -1110,12 +1205,11 @@ mod tests {
 
     /// Send a speech request over a bare connection and read `bytes` of the response.
     async fn raw_speech(base: &str, body: Value, bytes: usize) -> tokio::net::TcpStream {
-        let mut stream = tokio::net::TcpStream::connect(base.trim_start_matches("http://"))
-            .await
-            .unwrap();
+        let host = base.trim_start_matches("http://");
+        let mut stream = tokio::net::TcpStream::connect(host).await.unwrap();
         let body = body.to_string();
         let request = format!(
-            "POST /v1/audio/speech HTTP/1.1\r\nhost: x\r\ncontent-type: application/json\r\n\
+            "POST /v1/audio/speech HTTP/1.1\r\nhost: {host}\r\ncontent-type: application/json\r\n\
              content-length: {}\r\n\r\n{body}",
             body.len()
         );
@@ -1337,5 +1431,107 @@ mod tests {
         let body = json!({"model": "tone", "input": at_limit, "voice": "Tone", "speed": 1.0});
         assert_eq!(speak(&base, body).await.status(), StatusCode::OK);
         models.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn web_pages_and_foreign_hosts_are_refused_before_any_model_work() {
+        let (standins, _models, base) = server("gateway-access", &[("tone", 10, &[])]).await;
+        let port = base.rsplit(':').next().unwrap().to_owned();
+        let client = reqwest::Client::new();
+        let refused = async |response: reqwest::Response, code: &str| {
+            assert_eq!(response.status(), StatusCode::FORBIDDEN);
+            let body: Value = response.json().await.unwrap();
+            assert_eq!(body["error"]["code"], code, "{body}");
+            assert_eq!(body["error"]["type"], "invalid_request_error", "{body}");
+        };
+
+        // A page's speech request and its multipart upload, which needs no preflight.
+        let speech = client
+            .post(format!("{base}/v1/audio/speech"))
+            .header(header::ORIGIN, "http://evil.test")
+            .json(&tone(json!({"response_format": "pcm"})))
+            .send()
+            .await
+            .unwrap();
+        refused(speech, "origin_not_allowed").await;
+        let upload = client
+            .post(format!("{base}/v1/audio/transcriptions"))
+            .header(header::ORIGIN, "http://evil.test")
+            .header(header::CONTENT_TYPE, "multipart/form-data; boundary=x")
+            .body("--x\r\nContent-Disposition: form-data; name=\"model\"\r\n\r\nfake\r\n--x--\r\n")
+            .send()
+            .await
+            .unwrap();
+        refused(upload, "origin_not_allowed").await;
+        assert!(standins.pids("tone").is_empty(), "a worker started");
+
+        // A DNS-rebinding page reaches loopback under its own name.
+        for host in [
+            format!("evil.test:{port}"),
+            "127.0.0.1:1".to_owned(),
+            "localhost".to_owned(),
+        ] {
+            let response = client
+                .get(format!("{base}/health"))
+                .header(header::HOST, &host)
+                .send()
+                .await
+                .unwrap();
+            refused(response, "host_not_allowed").await;
+        }
+
+        // Loopback names on the server's port, without an origin or with the allowed one.
+        for host in [
+            format!("localhost:{port}"),
+            format!("LocalHost:{port}"),
+            format!("127.0.0.1:{port}"),
+            format!("127.1.2.3:{port}"),
+            format!("[::1]:{port}"),
+        ] {
+            let response = client
+                .get(format!("{base}/health"))
+                .header(header::HOST, &host)
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::OK, "{host}");
+        }
+        let allowed = client
+            .post(format!("{base}/v1/audio/speech"))
+            .header(header::ORIGIN, ALLOWED)
+            .json(&tone(json!({"response_format": "pcm"})))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(allowed.status(), StatusCode::OK);
+        assert!(!allowed.bytes().await.unwrap().is_empty());
+    }
+
+    #[test]
+    fn an_exposed_server_takes_any_host_but_still_refuses_web_pages() {
+        let access = Access {
+            bound: "0.0.0.0:8000".parse().unwrap(),
+            origins: Vec::new(),
+        };
+        let headers = |pairs: &[(header::HeaderName, &str)]| {
+            pairs
+                .iter()
+                .map(|(name, value)| (name.clone(), value.parse().unwrap()))
+                .collect::<HeaderMap>()
+        };
+        assert!(access.exposed());
+        assert!(
+            access
+                .check(&headers(&[(header::HOST, "voice.lan:8000")]))
+                .is_ok()
+        );
+        assert!(
+            access
+                .check(&headers(&[
+                    (header::HOST, "voice.lan:8000"),
+                    (header::ORIGIN, "http://voice.lan:8000"),
+                ]))
+                .is_err()
+        );
     }
 }

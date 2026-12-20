@@ -37,3 +37,7 @@ Indic Parler-TTS by AI4Bharat and Hugging Face, Apache-2.0 (weights: the Hugging
 
 - **DAC 44 kHz codec weights** — MIT License, Copyright (c) 2023-present, Descript (github.com/descriptinc/descript-audio-codec: "Weights are released as part of this repo under MIT license"). They are inside the checkpoint above, which decodes its audio with them.
 - **Flan-T5 tokenizer** — Apache License 2.0, by Google (card metadata of `google/flan-t5-large`). The worker loads only its tokenizer files from `google/flan-t5-large` at revision `0613663d0d48ea86ba8cb3d7a44f0f65dc596a2a`, unmodified, to read voice descriptions; the text encoder's weights are in the checkpoint.
+
+### Silero VAD (`silero-vad`)
+
+Silero VAD by the Silero Team, MIT License, Copyright (c) 2020-present Silero Team (the LICENSE file of github.com/snakers4/silero-vad; a badge in its README says CC BY-NC, and the LICENSE file governs). Live sessions load `onnx/model.onnx` from `onnx-community/silero-vad` at revision `e71cae966052b992a7eca6b17738916ce0eca4ec`, unmodified: ONNX Community's copy of the Silero VAD v5 graph, under the same LICENSE file.

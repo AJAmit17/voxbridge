@@ -109,11 +109,11 @@ SYSTEM_MAP = dict(
 
         G("core", 40, 700, 2700, 1080, "core", "Rust core: one binary, one process"),
         B("gateway", 80, 790, 2620, 180, "core",
-          "Gateway (axum + tokio): HTTP, server-sent events (SSE), WebSocket; API key check when hosted\n"
+          "Gateway (axum + tokio): HTTP, server-sent events (SSE), WebSocket; Origin and Host checks; API key check when hosted\n"
           "POST /v1/audio/transcriptions    multipart in; JSON, verbose JSON or SSE out\n"
           "POST /v1/audio/speech    JSON in; audio bytes or SSE out\n"
           "GET /v1/audio/models        GET /v1/audio/voices\n"
-          "WS /v1/realtime    a subset of OpenAI's Realtime protocol"),
+          "WS /v1/realtime    live transcription, a subset of OpenAI's Realtime protocol"),
         B("audio", 80, 1100, 360, 140, "core", "Audio\ndecode, resample to\n16 kHz mono, chunk,\nencode output formats"),
         B("session", 560, 1100, 360, 140, "core", "Session manager\nstate of each\nrealtime WebSocket\nsession"),
         B("router", 1160, 1100, 840, 140, "core", "Router\nchooses the adapter for a request from\nthe model's manifest + the detected hardware"),
@@ -247,40 +247,36 @@ LIFE_OF_A_REQUEST = dict(
 LANES = [  # id, centre x, kind, header text
     ("client", 200, "client", "Client"),
     ("gw", 1000, "core", "Gateway +\nSession manager"),
-    ("vad", 1600, "core", "Silero VAD\n(native)"),
-    ("stt", 2150, "core", "Speech-to-text adapter\n(native Whisper or\nIndicConformer)"),
-    ("tts", 2700, "worker", "Text-to-speech worker\n(Python process, via\nthe worker adapter)"),
+    ("vad", 1700, "core", "Silero VAD\n(native, one\nper session)"),
+    ("stt", 2400, "core", "Speech-to-text adapter\n(native Whisper or\nIndicConformer)"),
 ]
 
 EVENTS = [  # from lane, to lane, label, label x (None: middle)
-    ("client", "gw", "open the WebSocket: WS /v1/realtime", None),
-    ("client", "gw", "session.update (JSON): session settings", None),
-    ("client", "gw", "input_audio_buffer.append: base64 PCM (repeated)", None),
-    ("gw", "vad", "in-process: 16 kHz PCM frames\n(repeated)", None),
-    ("vad", "gw", "in-process: speech started", None),
+    ("client", "gw", "open the WebSocket:\nWS /v1/realtime?intent=transcription", None),
+    ("gw", "client", "session.created", None),
+    ("client", "gw", "session.update (JSON): model, language, turn detection", None),
+    ("gw", "client", "session.updated", None),
+    ("client", "gw", "input_audio_buffer.append: base64 24 kHz PCM (repeated)", None),
+    ("gw", "vad", "in-process: resampled to 16 kHz,\n32 ms frames (repeated)", None),
+    ("vad", "gw", "in-process: speech probability", None),
     ("gw", "client", "input_audio_buffer.speech_started", None),
-    ("vad", "gw", "in-process: speech stopped", None),
-    ("gw", "client", "input_audio_buffer.speech_stopped", None),
+    ("gw", "client", "input_audio_buffer.speech_stopped\n(after the silence, or at the utterance limit)", None),
     ("gw", "client", "input_audio_buffer.committed", None),
-    ("gw", "stt", "in-process: committed\naudio turn (16 kHz PCM)", 1300),
-    ("stt", "gw", "in-process stream:\ntranscript text", 1300),
-    ("gw", "client", "conversation.item.input_audio_transcription.delta\n(repeated)", None),
+    ("gw", "stt", "in-process: the committed\nutterance (16 kHz PCM)", 1350),
+    ("stt", "gw", "in-process: its whole transcript", 1350),
+    ("gw", "client", "conversation.item.input_audio_transcription.delta\n(one, carrying the whole text)", None),
     ("gw", "client", "conversation.item.input_audio_transcription.completed", None),
-    ("client", "gw", "response.create: text to speak", None),
-    ("gw", "tts", "loopback HTTP:\nPOST /v1/audio/speech (JSON)", 1875),
-    ("tts", "gw", "streamed PCM chunks\n(chunked HTTP body)", 1875),
-    ("gw", "client", "response.output_audio.delta: base64 audio (repeated)", None),
-    ("gw", "client", "response.done", None),
 ]
 
-DASHED_EVENTS = {"in-process: speech started", "in-process: speech stopped"}
+DASHED_EVENTS = {"in-process: speech probability"}
 
 
 def live_session():
     top, step, bar_w = 360, 95, 16
     items = [
-        T("h1", 40, 24, "Live session: WS /v1/realtime, a subset of OpenAI's Realtime protocol", 28),
-        T("h2", 40, 70, "Time runs downward. Events 1 to 13 carry speech in (turn detection, transcription); 14 to 18 carry speech out.", 18),
+        T("h1", 40, 24, "Live session: WS /v1/realtime, the transcription form of OpenAI's Realtime protocol", 28),
+        T("h2", 40, 70, "Time runs downward. Speech in only: text-to-speech stays POST /v1/audio/speech. "
+          "With turn detection off,\nthe client sends input_audio_buffer.commit instead of events 7 to 9.", 18),
     ]
     xs = {lid: x for lid, x, _, _ in LANES}
     ys = [top + i * step for i in range(len(EVENTS))]
@@ -294,14 +290,14 @@ def live_session():
         items.append(B("bar_" + lid, x - bar_w // 2, y0, bar_w, y1 - y0, kind, ""))
     for n, ((a, b, label, lx), y) in enumerate(zip(EVENTS, ys), 1):
         right = xs[b] > xs[a]
-        dash = label in DASHED_EVENTS or b == "client" or a in ("stt", "tts")
+        dash = label in DASHED_EVENTS or b == "client" or a == "stt"
         items.append(A("bar_" + a, "bar_" + b, f"{n}  {label}", s="r" if right else "l",
                        e="l" if right else "r", sp=y, ep=y,
                        at=(lx, y) if lx else None, dash=dash))
     return items
 
 
-LIVE_SESSION = dict(key="live", name="3. Live session (WS /v1/realtime)", w=3000, h=2140, items=live_session())
+LIVE_SESSION = dict(key="live", name="3. Live session (WS /v1/realtime)", w=2800, h=1820, items=live_session())
 
 
 # --------------------------------------------------------------------------

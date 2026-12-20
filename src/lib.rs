@@ -5,6 +5,7 @@ pub mod audio;
 pub mod gateway;
 pub mod indic_conformer;
 pub mod manager;
+pub mod realtime;
 pub mod registry;
 #[cfg(test)]
 mod standin;

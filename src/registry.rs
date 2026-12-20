@@ -140,8 +140,9 @@ pub enum Runtime {
     /// A process of its own that serves the OpenAI audio API on loopback.
     #[serde(rename = "worker")]
     Worker,
-    // ponytail: the one ONNX Runtime adapter is IndicConformer's; a second ONNX model family
-    // needs a field naming its adapter.
+    // ponytail: two ONNX Runtime families, told apart by task: speech-to-text is IndicConformer,
+    // voice activity detection is Silero. A second family for one task needs a field naming its
+    // adapter.
     #[serde(rename = "onnxruntime")]
     OnnxRuntime,
 }
@@ -524,6 +525,10 @@ mod tests {
         let conformer = registry.get("indic-conformer-600m").unwrap();
         assert_eq!(conformer.backends[0].runtime, Runtime::OnnxRuntime);
         assert!(!conformer.capabilities.contains_key("language_detection"));
+        assert_eq!(conformer.capabilities["turn_detection"], Mark::Runtime);
+        let vad = registry.get("silero-vad").unwrap();
+        assert!(vad.has_task(Task::Vad));
+        assert_eq!(vad.backends[0].files, ["onnx/model.onnx"]);
         let maya = registry.get("maya2-native").unwrap();
         assert!(maya.has_task(Task::Tts));
         assert_eq!(maya.voice("ahana"), Some("Ahana"));
