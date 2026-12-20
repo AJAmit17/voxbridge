@@ -1513,6 +1513,8 @@ mod tests {
     /// cancelled or for at most 20 s.
     #[derive(Default)]
     struct Counter {
+        /// Sessions that got as far as loading their detector.
+        opened: AtomicUsize,
         held: AtomicBool,
         cancelled: AtomicUsize,
         calls: Mutex<Vec<usize>>,
@@ -1581,6 +1583,7 @@ mod tests {
         }
 
         async fn detector(&self) -> anyhow::Result<Box<dyn Detector>> {
+            self.counter.opened.fetch_add(1, Ordering::Relaxed);
             Ok(Box::new(Loudness))
         }
     }
@@ -1662,6 +1665,9 @@ mod tests {
         registry
     }
 
+    /// The one web page origin the test servers allow.
+    const ALLOWED: &str = "http://localhost:5173";
+
     /// Limits that stay out of the way unless a test lowers one.
     fn roomy() -> Limits {
         Limits {
@@ -1681,9 +1687,15 @@ mod tests {
             counter: counter.clone(),
         });
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let url = format!("ws://{}/v1/realtime", listener.local_addr().unwrap());
-        tokio::spawn(async move { axum::serve(listener, router(engines, limits)).await });
-        (url, counter)
+        let bound = listener.local_addr().unwrap();
+        // Behind the gateway's checks, as the server runs it.
+        let access = crate::gateway::Access {
+            bound,
+            origins: vec![ALLOWED.to_owned()],
+        };
+        let app = crate::gateway::guard(router(engines, limits), access);
+        tokio::spawn(async move { axum::serve(listener, app).await });
+        (format!("ws://{bound}/v1/realtime"), counter)
     }
 
     type Ws = tokio_tungstenite::WebSocketStream<
@@ -2169,6 +2181,36 @@ mod tests {
         assert_eq!(error["error"]["code"], "session_expired", "{error}");
         assert!(started.elapsed() < Duration::from_secs(2));
         keep_busy.abort();
+    }
+
+    #[tokio::test]
+    async fn only_allowed_web_pages_open_sessions() {
+        use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+
+        let (url, counter) = serve(roomy()).await;
+        let from = |origin: &str| {
+            let mut request = format!("{url}?intent=transcription")
+                .into_client_request()
+                .unwrap();
+            request
+                .headers_mut()
+                .insert(header::ORIGIN, origin.parse().unwrap());
+            request
+        };
+        let refused = tokio_tungstenite::connect_async(from("http://evil.test")).await;
+        let Err(tokio_tungstenite::tungstenite::Error::Http(response)) = refused else {
+            panic!("a page from another origin opened a session");
+        };
+        assert_eq!(response.status(), 403);
+        let body: Value = serde_json::from_slice(response.body().as_deref().unwrap()).unwrap();
+        assert_eq!(body["error"]["code"], "origin_not_allowed", "{body}");
+        assert_eq!(counter.opened.load(Ordering::Relaxed), 0);
+
+        let (mut ws, _) = tokio_tungstenite::connect_async(from(ALLOWED))
+            .await
+            .unwrap();
+        assert_eq!(next(&mut ws).await["type"], "session.created");
+        assert_eq!(counter.opened.load(Ordering::Relaxed), 1);
     }
 
     #[tokio::test]

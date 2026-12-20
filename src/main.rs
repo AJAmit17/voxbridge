@@ -33,6 +33,10 @@ enum Command {
         /// for each; without it they are listed as unavailable.
         #[arg(long = "experimental", value_name = "MODEL")]
         experimental: Vec<String>,
+        /// Let web pages from this origin call the API, e.g. `http://localhost:3000`. Repeat for
+        /// each. Without it every request that carries an `Origin` header is refused.
+        #[arg(long = "allow-origin", value_name = "ORIGIN")]
+        allow_origin: Vec<String>,
     },
 }
 
@@ -43,6 +47,7 @@ async fn main() -> anyhow::Result<()> {
         models,
         memory_budget_mb,
         experimental,
+        allow_origin,
     } = Cli::parse().command;
     let models = std::fs::canonicalize(&models)
         .with_context(|| format!("models directory {}", models.display()))?;
@@ -52,12 +57,27 @@ async fn main() -> anyhow::Result<()> {
     let manager = Arc::new(ModelManager::new(registry, memory_budget_mb, worker_dir));
 
     let listener = tokio::net::TcpListener::bind(bind).await?;
+    let access = gateway::Access {
+        bound: listener.local_addr()?,
+        // Browsers send an origin without a trailing slash.
+        origins: allow_origin
+            .iter()
+            .map(|o| o.trim_end_matches('/').to_owned())
+            .collect(),
+    };
     eprintln!(
         "voxbridge listening on http://{} (memory budget {memory_budget_mb} MB)",
-        listener.local_addr()?
+        access.bound
     );
+    if access.exposed() {
+        eprintln!(
+            "warning: bound to {}, so the server is reachable from the network; it has no \
+             authentication, and anyone who can reach it can use it",
+            access.bound
+        );
+    }
     let mut terminate = signal(SignalKind::terminate())?;
-    let server = axum::serve(listener, gateway::router(manager.clone()));
+    let server = axum::serve(listener, gateway::router(manager.clone(), access));
     tokio::select! {
         result = async { server.await } => result?,
         _ = tokio::signal::ctrl_c() => eprintln!("interrupted; stopping"),

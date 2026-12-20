@@ -109,7 +109,7 @@ SYSTEM_MAP = dict(
 
         G("core", 40, 700, 2700, 1080, "core", "Rust core: one binary, one process"),
         B("gateway", 80, 790, 2620, 180, "core",
-          "Gateway (axum + tokio): HTTP, server-sent events (SSE), WebSocket; API key check when hosted\n"
+          "Gateway (axum + tokio): HTTP, server-sent events (SSE), WebSocket; Origin and Host checks; API key check when hosted\n"
           "POST /v1/audio/transcriptions    multipart in; JSON, verbose JSON or SSE out\n"
           "POST /v1/audio/speech    JSON in; audio bytes or SSE out\n"
           "GET /v1/audio/models        GET /v1/audio/voices\n"
