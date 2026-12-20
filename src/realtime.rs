@@ -36,9 +36,10 @@ use tokio::time::Instant;
 use crate::INPUT_SAMPLE_RATE;
 use crate::manager::{ModelManager, UseError};
 use crate::registry::{Registry, Task};
+use crate::segment::{DEFAULT_VAD, Vad};
 use crate::stt::SpeechToText;
 use crate::supervisor::StartError;
-use crate::vad::{Detector, FRAME, Silero};
+use crate::vad::{Detector, FRAME};
 
 /// The sample rate the protocol's `audio/pcm` format carries; the only one it allows.
 const CLIENT_SAMPLE_RATE: u32 = 24_000;
@@ -55,22 +56,11 @@ const LINGER: Duration = Duration::from_secs(1);
 /// Events waiting for the client to read them. Past this the session waits for the client.
 const OUTGOING: usize = 64;
 
-/// What `server_vad` means when a field is left out: OpenAI's documented defaults.
-const DEFAULT_VAD: Vad = Vad {
-    threshold: 0.5,
-    prefix_padding_ms: 300,
-    silence_duration_ms: 500,
-};
-
 /// Turn-detection settings are honoured inside these bounds and clamped to them; the effective
 /// values come back in `session.updated`.
 const THRESHOLD: (f64, f64) = (0.05, 0.95);
 const PREFIX_PADDING_MS: (f64, f64) = (0.0, 2000.0);
 const SILENCE_DURATION_MS: (f64, f64) = (100.0, 5000.0);
-
-/// How far below the threshold a frame must fall to count as silence once speech has started:
-/// Silero's own rule, so one frame near the threshold does not end an utterance.
-const HYSTERESIS: f32 = 0.15;
 
 /// With turn detection off, the probability at which a frame counts as speech when deciding
 /// whether audio that reached the utterance limit holds anything to transcribe.
@@ -147,24 +137,7 @@ impl Engines for ModelManager {
     }
 
     async fn detector(&self) -> anyhow::Result<Box<dyn Detector>> {
-        let (manifest, backend) = self
-            .registry()
-            .iter()
-            .filter(|m| m.has_task(Task::Vad))
-            .find_map(|m| Some((m, m.backend_here()?)))
-            .context("no voice activity detector has a backend on this platform")?;
-        let dir =
-            crate::weights::fetch_all(&manifest.repository, &manifest.revision, &backend.files)
-                .await?;
-        let path = dir.join(&backend.files[0]);
-        // ponytail: each session loads its own copy (about 2 MB of weights); a shared session
-        // pool would save memory past a few dozen sessions.
-        tokio::task::spawn_blocking(move || {
-            let silero = Silero::new(&crate::onnx_environment()?, &path)
-                .with_context(|| format!("loading {}", path.display()))?;
-            Ok(Box::new(silero) as Box<dyn Detector>)
-        })
-        .await?
+        ModelManager::detector(self).await
     }
 }
 
@@ -669,14 +642,6 @@ impl Refusal {
             "event_id": client_event,
         }})
     }
-}
-
-/// `server_vad`'s settings, in force.
-#[derive(Clone, Copy, Debug, PartialEq)]
-struct Vad {
-    threshold: f64,
-    prefix_padding_ms: u64,
-    silence_duration_ms: u64,
 }
 
 /// A session's configuration.
@@ -1241,11 +1206,9 @@ impl Session {
             self.heard_speech |= probability >= SPEECH;
             return Ok(());
         };
-        // At most half the utterance limit, so speech always has room after its prefix.
-        let prefix =
-            ((vad.prefix_padding_ms * SAMPLES_PER_MS) as usize).min(self.config.max_samples / 2);
+        let prefix = vad.prefix(self.config.max_samples);
         let Some(speech) = &mut self.speech else {
-            if probability >= vad.threshold as f32 {
+            if vad.starts(probability) {
                 self.keep_last(prefix + FRAME);
                 self.start_speech(actions);
             } else {
@@ -1253,12 +1216,7 @@ impl Session {
             }
             return Ok(());
         };
-        if probability < (vad.threshold as f32 - HYSTERESIS).max(0.01) {
-            speech.silence += FRAME;
-        } else {
-            speech.silence = 0;
-        }
-        if speech.silence >= (vad.silence_duration_ms * SAMPLES_PER_MS) as usize {
+        if vad.ends(&mut speech.silence, probability) {
             self.stop_speech(actions);
         }
         Ok(())

@@ -276,18 +276,51 @@ def test_missing_language_is_400_when_the_model_cannot_detect_it(
     "model",
     [m for m in STT_MODELS if manifest(m).get("max_audio_seconds")] or [None],
 )
-def test_audio_over_the_models_limit_is_400(
+def test_audio_over_the_models_limit_is_transcribed_in_pieces(
     client: openai.OpenAI, model: str | None
 ) -> None:
+    # Until long audio was cut at pauses, this was refused with 400.
     if model is None:
         pytest.skip("no model under test has an audio limit")
-    seconds = manifest(model)["max_audio_seconds"] + 1
-    with pytest.raises(openai.BadRequestError, match="at most"):
-        client.audio.transcriptions.create(
-            model=model,
-            file=("long.wav", wav_16k_mono(int(seconds * 16_000))),
-            **language_argument(model),
+    language = clip_language(model)
+    path, words, clip_seconds = CLIPS[language]
+    copies = math.ceil(manifest(model)["max_audio_seconds"] / clip_seconds) + 2
+    with wave.open(str(path), "rb") as w:
+        assert (w.getframerate(), w.getnchannels(), w.getsampwidth()) == (16_000, 1, 2)
+        clip = w.readframes(w.getnframes())
+    # The clip again and again with a second of silence after each.
+    pcm = (clip + b"\0\0" * 16_000) * copies
+    result = client.audio.transcriptions.create(
+        model=model,
+        file=("long.wav", wav_16k_mono(pcm=pcm)),
+        response_format="verbose_json",
+        language=language,
+    )
+    assert result.duration == pytest.approx(len(pcm) / 32_000, abs=0.1)
+    assert result.duration > manifest(model)["max_audio_seconds"]
+    with path.open("rb") as f:
+        once = client.audio.transcriptions.create(
+            model=model, file=f, language=language
         )
+    for word in words:
+        expected = once.text.lower().count(word) * copies
+        assert result.text.lower().count(word) == expected, result.text
+    # Each piece is a segment, in order, within the audio; the text is theirs joined.
+    assert len(result.segments) >= copies
+    for before, after in zip(result.segments, result.segments[1:], strict=False):
+        assert before.end <= after.start
+    assert 0 <= result.segments[0].start
+    assert result.segments[-1].end <= result.duration
+    assert " ".join(s.text for s in result.segments) == result.text
+
+    # Silence over the limit has nothing to transcribe.
+    seconds = manifest(model)["max_audio_seconds"] + 1
+    silent = client.audio.transcriptions.create(
+        model=model,
+        file=("silent.wav", wav_16k_mono(int(seconds * 16_000))),
+        language=language,
+    )
+    assert silent.text == ""
 
 
 def test_experimental_models_not_opted_in_are_unavailable_and_400(
@@ -318,13 +351,14 @@ def test_unknown_model_is_404(client: openai.OpenAI) -> None:
         client.audio.transcriptions.create(model="no-such-model", file=f)
 
 
-def wav_16k_mono(n_samples: int) -> bytes:
+def wav_16k_mono(n_samples: int = 0, pcm: bytes | None = None) -> bytes:
+    """A WAV file of `pcm`, 16-bit samples, or else of `n_samples` of silence."""
     buffer = io.BytesIO()
     with wave.open(buffer, "wb") as w:
         w.setnchannels(1)
         w.setsampwidth(2)
         w.setframerate(16_000)
-        w.writeframes(b"\0\0" * n_samples)
+        w.writeframes(b"\0\0" * n_samples if pcm is None else pcm)
     return buffer.getvalue()
 
 

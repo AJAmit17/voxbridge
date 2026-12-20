@@ -29,7 +29,9 @@ pub struct Manifest {
     /// Named voices a text-to-speech model ships with.
     #[serde(default)]
     pub voices: Vec<String>,
-    /// Longest audio a speech-to-text model takes, in seconds; longer uploads are refused.
+    /// Longest audio a speech-to-text model takes at once, in seconds. Longer uploads are cut
+    /// at pauses into pieces no longer than this and transcribed piece by piece
+    /// (`segment::transcribe`).
     pub max_audio_seconds: Option<f64>,
     /// Samples a second of the `pcm` a text-to-speech model's worker sends: its codec's own rate.
     #[serde(default = "openai_speech_rate")]
@@ -537,6 +539,11 @@ mod tests {
         assert_eq!(conformer.backends[0].runtime, Runtime::OnnxRuntime);
         assert!(!conformer.capabilities.contains_key("language_detection"));
         assert_eq!(conformer.capabilities["turn_detection"], Mark::Runtime);
+        // Long uploads are cut into pieces for a model with a limit, and only for one.
+        assert_eq!(conformer.capabilities["long_audio"], Mark::Runtime);
+        for whisper in ["whisper-tiny", "whisper-large-v3-turbo"] {
+            assert_eq!(registry.get(whisper).unwrap().max_audio_seconds, None);
+        }
         let vad = registry.get("silero-vad").unwrap();
         assert!(vad.has_task(Task::Vad));
         assert_eq!(vad.backends[0].files, ["onnx/model.onnx"]);

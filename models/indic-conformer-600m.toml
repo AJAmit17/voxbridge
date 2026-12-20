@@ -9,15 +9,16 @@ tasks = ["stt"]
 languages = ["as", "bn", "brx", "doi", "gu", "hi", "kn", "kok", "ks", "mai", "ml", "mni", "mr", "ne", "or", "pa", "sa", "sat", "sd", "ta", "te", "ur"]
 # Measured 2026-12-20 with the repository's reference script and with VoxBridge alike, on Hindi FLEURS
 # utterances joined end to end: transcribed whole up to 60 s, then collapsed (65 s gave 33 of about 120
-# words, 100 s gave none). The cap keeps a margin below that.
+# words, 100 s gave none). The model gets at most 30 s at once, a margin below that; VoxBridge cuts
+# longer uploads into pieces of at most 30 s (`long_audio` below).
 max_audio_seconds = 30
 limits = [
     "Needs `language` on every request: the model does not detect the language, and a request without one is refused.",
-    "Audio up to 30 seconds; longer uploads are refused. Past about a minute its transcripts collapse, so split longer audio first.",
+    "The model takes at most 30 seconds at once; past about a minute its transcripts collapse. VoxBridge cuts longer uploads (up to the server's 30 minutes) at pauses that Silero VAD finds, leaves out the silence between, transcribes the pieces one after another and joins their texts with spaces. Speech with no pause of half a second in 30 seconds is cut at the quietest 10 ms of its last 5 seconds: a word spoken across that cut can be lost or come out twice, half in each piece. Speech the detector misses, such as speech under loud music, is left out.",
+    "Segment times are the pieces' bounds in the upload, found by voice activity detection with 0.3 s of padding either side: where each piece of text was said, not when each word was. Audio of 30 seconds or less is one segment.",
     "Only CTC decoding is served; the repository's RNN-T decoder is not.",
     "Writes only each language's own script: the vocabularies hold no Latin letters and no digits, so English words and numbers come out spelled in that script. Punctuation exists only for `ur` and `ks`. `sd` (Sindhi) is written in Devanagari.",
-    "No timestamps: verbose_json has no segments.",
-    "One transcription at a time per loaded model; a second request waits for it.",
+    "One transcription at a time per loaded model; a second request waits for it, piece by piece when the first is long.",
 ]
 
 # code and weights: the Hugging Face card's text ("IndicConformer is released under the MIT license") and its
@@ -29,8 +30,13 @@ code = "MIT"
 weights = "MIT"
 gated = true
 
-# No language detection (a request must name the language) and no timestamps.
+# No language detection: a request must name the language.
 [capabilities]
+# Uploads over `max_audio_seconds`: VoxBridge cuts them at pauses with Silero VAD and transcribes the pieces in
+# turn (src/segment.rs). The model itself takes at most about a minute.
+long_audio = "runtime"
+# verbose_json segments are those pieces, timed by voice activity detection; the model times nothing itself.
+segment_timestamps = "runtime"
 # Live sessions (WS /v1/realtime): VoxBridge finds where each utterance ends with Silero VAD and transcribes it
 # whole. The model streams no partial text, so a live transcript arrives once per utterance.
 turn_detection = "runtime"

@@ -14,6 +14,7 @@ use crate::indic_conformer::IndicConformer;
 use crate::registry::{Registry, Runtime, Task};
 use crate::stt::SpeechToText;
 use crate::supervisor::{Lease, Resident, StartError, Supervisor};
+use crate::vad::{Detector, Silero};
 use crate::weights;
 use crate::whisper::Whisper;
 use crate::worker::Worker;
@@ -129,6 +130,28 @@ impl ModelManager {
 
     pub fn is_loaded(&self, id: &str) -> bool {
         self.turns.contains_key(id) && self.residents.is_loaded(id)
+    }
+
+    /// A fresh voice activity detector, for one live session or one upload: the first model
+    /// with the `vad` task and a backend here.
+    pub async fn detector(&self) -> anyhow::Result<Box<dyn Detector>> {
+        let (manifest, backend) = self
+            .registry
+            .iter()
+            .filter(|m| m.has_task(Task::Vad))
+            .find_map(|m| Some((m, m.backend_here()?)))
+            .context("no voice activity detector has a backend on this platform")?;
+        let dir =
+            weights::fetch_all(&manifest.repository, &manifest.revision, &backend.files).await?;
+        let path = dir.join(&backend.files[0]);
+        // ponytail: each user loads its own copy (about 2 MB of weights); a shared session
+        // pool would save memory past a few dozen at once.
+        tokio::task::spawn_blocking(move || {
+            let silero = Silero::new(&crate::onnx_environment()?, &path)
+                .with_context(|| format!("loading {}", path.display()))?;
+            Ok(Box::new(silero) as Box<dyn Detector>)
+        })
+        .await?
     }
 
     /// The speech-to-text model `id`, loaded if needed. Hold the [`InUse`] for as long as the

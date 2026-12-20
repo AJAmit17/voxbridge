@@ -20,6 +20,9 @@ pub trait Detector: Send {
     /// Probability, 0 to 1, that this frame of 16 kHz mono audio, which follows the last one
     /// given, contains speech.
     fn speech_probability(&mut self, frame: &[f32; FRAME]) -> anyhow::Result<f32>;
+
+    /// Forget the audio heard so far, as if the next frame began a new stream.
+    fn reset(&mut self) {}
 }
 
 pub struct Silero {
@@ -75,6 +78,10 @@ impl Silero {
 impl Detector for Silero {
     fn speech_probability(&mut self, frame: &[f32; FRAME]) -> anyhow::Result<f32> {
         Ok(Silero::speech_probability(self, frame)?)
+    }
+
+    fn reset(&mut self) {
+        Silero::reset(self);
     }
 }
 
