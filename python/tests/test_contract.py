@@ -505,6 +505,41 @@ def model_rate(model: str) -> int:
     return manifest(model).get("sample_rate", SPEECH_SAMPLE_RATE)
 
 
+@pytest.mark.parametrize("model", STT_MODELS)
+def test_transcription_says_how_long_loading_took(
+    client: openai.OpenAI, model: str
+) -> None:
+    loads = []
+    for _ in range(2):
+        with CLIPS[clip_language(model)][0].open("rb") as f:
+            raw = client.audio.transcriptions.with_raw_response.create(
+                model=model, file=f, **language_argument(model)
+            )
+        loads.append(int(raw.headers["voxbridge-load-ms"]))
+        assert contains_expected_words(model, raw.parse().text)
+    # The first may have loaded the model; the second found it in memory.
+    assert loads[0] >= 0 and loads[1] < 50, loads
+
+
+@pytest.mark.parametrize("stream_format", ["audio", "sse"])
+def test_pcm_speech_states_its_rate_and_channels(
+    standin_client: openai.OpenAI, stream_format: str
+) -> None:
+    with standin_client.audio.speech.with_streaming_response.create(
+        **speech_request(STANDIN), response_format="pcm", stream_format=stream_format
+    ) as response:
+        assert response.headers["voxbridge-sample-rate"] == str(SPEECH_SAMPLE_RATE)
+        assert response.headers["voxbridge-channels"] == "1"
+        assert int(response.headers["voxbridge-load-ms"]) >= 0
+        response.read()
+    # Formats that describe themselves carry no such headers.
+    with standin_client.audio.speech.with_streaming_response.create(
+        **speech_request(STANDIN), response_format="wav"
+    ) as response:
+        assert "voxbridge-sample-rate" not in response.headers
+        response.read()
+
+
 @pytest.mark.parametrize("model", SPEAKERS)
 def test_speech_wav(request: pytest.FixtureRequest, model: str) -> None:
     client = speech_client(request, model)

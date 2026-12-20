@@ -62,6 +62,15 @@ const RETRY_AFTER_S: u64 = 10;
 const DRAIN_TIME: Duration = Duration::from_secs(if cfg!(test) { 2 } else { 10 });
 const DRAIN_BYTES: usize = 4 * MAX_UPLOAD_BYTES;
 
+/// Response header: milliseconds the request waited for its model to be loaded, 0 when it was
+/// in memory already. On every transcription and speech response that has a model.
+const LOAD_MS: &str = "voxbridge-load-ms";
+
+/// Response headers on `pcm` speech: samples a second and channels. OpenAI's `pcm` carries no
+/// description, and `audio/L16;rate=` would claim big-endian samples.
+const SAMPLE_RATE: &str = "voxbridge-sample-rate";
+const CHANNELS: &str = "voxbridge-channels";
+
 pub fn router(models: Arc<ModelManager>, access: Access) -> Router {
     let api = Router::new()
         .route("/health", get(|| async { Json(json!({"status": "ok"})) }))
@@ -493,6 +502,7 @@ async fn speak(
         .text_to_speech(id)
         .await
         .map_err(ApiError::unavailable)?;
+    let loading = in_use.loading();
     // Only now that the request has its turn, so requests waiting for one hold no process.
     // Killed on drop; `stream_speech` kills and reaps it.
     let encoder = encoder
@@ -537,11 +547,19 @@ async fn speak(
     } else {
         format.content_type()
     };
-    Ok((
+    let mut response = (
         [(header::CONTENT_TYPE, content_type)],
         Body::from_stream(body_stream(receiver, complete)),
     )
-        .into_response())
+        .into_response();
+    let headers = response.headers_mut();
+    headers.insert(LOAD_MS, (loading.as_millis() as u64).into());
+    // `pcm` has no header of its own to say what it is.
+    if format == SpeechFormat::Pcm {
+        headers.insert(SAMPLE_RATE, crate::SPEECH_SAMPLE_RATE.into());
+        headers.insert(CHANNELS, 1.into());
+    }
+    Ok(response)
 }
 
 /// Carry one synthesis from the worker, through the encoder if the format has one, to the
@@ -784,6 +802,7 @@ async fn transcribe(
         .speech_to_text(&model_id)
         .await
         .map_err(ApiError::unavailable)?;
+    let loading = in_use.loading();
     let (transcript, duration) = tokio::task::spawn_blocking(move || {
         let _in_use = in_use;
         let samples = audio::decode(&file, &flag)?;
@@ -806,7 +825,7 @@ async fn transcribe(
     .map_err(ApiError::internal)??;
     drop(cancel);
 
-    Ok(match format {
+    let mut response = match format {
         ResponseFormat::Json => Json(json!({"text": transcript.text})).into_response(),
         ResponseFormat::Text => (
             [(header::CONTENT_TYPE, "text/plain; charset=utf-8")],
@@ -829,7 +848,11 @@ async fn transcribe(
             }))
             .into_response()
         }
-    })
+    };
+    response
+        .headers_mut()
+        .insert(LOAD_MS, (loading.as_millis() as u64).into());
+    Ok(response)
 }
 
 struct CancelOnDrop(Arc<AtomicBool>);
@@ -1728,6 +1751,29 @@ mod tests {
                 "max_instructions_chars": 1000,
             })
         );
+        models.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn speech_says_how_long_loading_took_and_what_pcm_is() {
+        let slow = &["--slow-start", "1"][..];
+        let (_standins, models, base) = server("gateway-load", &[("tone", 10, slow)]).await;
+        let cold = speak(&base, tone(json!({"response_format": "pcm"}))).await;
+        let load_ms = |r: &reqwest::Response| -> u64 {
+            r.headers()[LOAD_MS].to_str().unwrap().parse().unwrap()
+        };
+        assert!(load_ms(&cold) >= 1000, "{}", load_ms(&cold));
+        assert_eq!(cold.headers()[SAMPLE_RATE], "24000");
+        assert_eq!(cold.headers()[CHANNELS], "1");
+        cold.bytes().await.unwrap();
+        for format in ["wav", "pcm"] {
+            let body = tone(json!({"response_format": format, "stream_format": "sse"}));
+            let warm = speak(&base, body).await;
+            assert!(load_ms(&warm) < 50, "{}", load_ms(&warm));
+            // Only `pcm` needs describing, whichever way it streams.
+            assert_eq!(warm.headers().contains_key(SAMPLE_RATE), format == "pcm");
+            warm.bytes().await.unwrap();
+        }
         models.shutdown().await;
     }
 
