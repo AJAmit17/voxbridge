@@ -2214,6 +2214,61 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_client_that_never_reads_loses_its_session() {
+        let limits = Limits {
+            sessions: 1,
+            client_stall: Duration::from_secs(1),
+            ..roomy()
+        };
+        let (url, _) = serve(limits).await;
+        // A small receive buffer, so the server's events back up soon.
+        let socket = tokio::net::TcpSocket::new_v4().unwrap();
+        socket.set_recv_buffer_size(4096).unwrap();
+        let address = url.trim_start_matches("ws://").split('/').next().unwrap();
+        let stream = tokio_tungstenite::MaybeTlsStream::Plain(
+            socket.connect(address.parse().unwrap()).await.unwrap(),
+        );
+        let (mut ws, _) =
+            tokio_tungstenite::client_async(format!("{url}?intent=transcription"), stream)
+                .await
+                .unwrap();
+        assert_eq!(next(&mut ws).await["type"], "session.created");
+        // Streams audio and clears it, so the server always has events to send, and never reads
+        // one: the events back up until the server can write no more.
+        let (mut sink, unread) = ws.split();
+        let flood = tokio::spawn(async move {
+            let audio = crate::gateway::base64(&[0u8; 480]);
+            loop {
+                let append = json!({"type": "input_audio_buffer.append", "audio": audio});
+                let clear = json!({"type": "input_audio_buffer.clear"});
+                for event in [append, clear] {
+                    if sink
+                        .send(WsMessage::Text(event.to_string().into()))
+                        .await
+                        .is_err()
+                    {
+                        return;
+                    }
+                }
+            }
+        });
+
+        // Its slot comes back once the server gives up on it.
+        let deadline = std::time::Instant::now() + Duration::from_secs(20);
+        loop {
+            match tokio_tungstenite::connect_async(format!("{url}?intent=transcription")).await {
+                Ok(_) => break,
+                Err(_) if std::time::Instant::now() < deadline => {
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                }
+                Err(e) => panic!("the stalled session kept its slot: {e}"),
+            }
+        }
+        flood.abort();
+        drop(unread);
+    }
+
+    #[tokio::test]
     async fn sessions_past_the_limit_are_refused_with_503() {
         let limits = Limits {
             sessions: 1,
