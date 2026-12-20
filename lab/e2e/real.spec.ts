@@ -2,12 +2,13 @@
 // server (see playwright.config.ts). Keeps to whisper-tiny for transcription and maya2-native for
 // speech, so it fits beside whatever else the machine is running. Screenshots go to LAB_SHOTS.
 
-import { mkdirSync } from "node:fs";
+import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import path from "node:path";
 
 import { expect, test, type Page } from "@playwright/test";
 
-const jfk = path.resolve(import.meta.dirname, "..", "..", "python", "tests", "fixtures", "jfk.wav");
+const fixtures = path.resolve(import.meta.dirname, "..", "..", "python", "tests", "fixtures");
+const jfk = path.join(fixtures, "jfk.wav");
 const shots = path.resolve(process.env.LAB_SHOTS ?? "test-results/real");
 mkdirSync(shots, { recursive: true });
 
@@ -44,6 +45,46 @@ test("Models screen lists the real registry", async ({ page }) => {
   await expect(maya.getByTestId("weights")).toContainText("maya-research/maya2-native");
   console.log(`maya2-native measured: ${await maya.getByTestId("measured-macos-arm64").innerText()}`);
   await shoot(page, "models");
+});
+
+/** hindi.wav five times with a second of silence after each, 45 s: past IndicConformer's 30. */
+function longHindi(): string {
+  const wav = readFileSync(path.join(fixtures, "hindi.wav"));
+  const pcm = wav.subarray(44);
+  const once = Buffer.concat([pcm, Buffer.alloc(32_000)]);
+  const data = Buffer.concat(Array.from({ length: 5 }, () => once));
+  const header = Buffer.from(wav.subarray(0, 44));
+  header.writeUInt32LE(36 + data.length, 4);
+  header.writeUInt32LE(data.length, 40);
+  const file = path.join(shots, "long-hindi.wav");
+  writeFileSync(file, Buffer.concat([header, data]));
+  return file;
+}
+
+test("the listing's long audio and cloning, and a long upload sent to the model the server cuts it for", async ({ page, request }) => {
+  const listing = await (await request.get("/api/vb/v1/audio/models")).json();
+  const conformer = listing.data.find((m: { id: string }) => m.id === "indic-conformer-600m");
+  test.skip(!conformer?.available, "the server was not started with --experimental indic-conformer-600m");
+  await page.goto("/models");
+  const sheet = page.getByTestId("model-indic-conformer-600m");
+  await expect(sheet.getByText("30 min (the server's cap), cut by the server into pieces of up to 30 s")).toBeVisible();
+  const maya = page.getByTestId("model-maya2-native");
+  await expect(maya.locator(".caps li", { hasText: "Voice cloning" }).locator(".mark")).toHaveAttribute("data-mark", "native");
+  await expect(maya.getByText("aufklarer/SpeechBrain-ECAPA-VoxCeleb-20M-MLX")).toBeVisible();
+
+  await page.goto("/");
+  const panel = await onlyModel(page, "Speech to text", "indic-conformer-600m");
+  await page.locator("#stt-language").selectOption("hi");
+  await page.getByTestId("file-input").setInputFiles(longHindi());
+  await expect(panel.getByText(/45 s ·/)).toBeVisible();
+  await expect(panel.getByText(/Takes at most/)).toHaveCount(0);
+  await panel.getByRole("button", { name: /Transcribe/ }).click();
+  const card = panel.getByTestId("transcript-indic-conformer-600m");
+  await expect(card.getByText("Done")).toBeVisible();
+  const text = await card.getByTestId("transcript-text").innerText();
+  console.log(`indic-conformer-600m on 45 s of Hindi: ${text}`);
+  console.log(`  metrics: ${(await card.locator(".metrics").innerText()).replace(/\s+/g, " ")}`);
+  expect(text.split("नमस्ते").length - 1).toBe(5);
 });
 
 test("upload jfk.wav and record from the microphone, transcribed by whisper-tiny", async ({ page }) => {

@@ -1,8 +1,9 @@
 // A small stand-in for VoxBridge, so the Lab's end-to-end tests run anywhere in seconds with no
 // model. It answers the public API with the real server's shapes and messages:
 //
-//   - the listing has the real four models, with indic-conformer-600m unavailable as when the
-//     server runs without `--experimental indic-conformer-600m`;
+//   - the listing has the real models, with indic-conformer-600m unavailable as when the
+//     server runs without `--experimental indic-conformer-600m`; the voice listing ends with one
+//     stored voice;
 //   - whisper-large-v3-turbo answers its first two transcriptions with 503 and `Retry-After: 1`,
 //     as a model still loading does;
 //   - speech streams 24 kHz 16-bit PCM in 100 ms pieces, 80 ms apart, so streaming is visible, as
@@ -70,12 +71,12 @@ function models() {
       revision: "2a77d305038dfc502fd9464e7d028b90381976cb",
       tasks: ["stt"],
       languages: ["as", "bn", "brx", "doi", "gu", "hi", "kn", "kok", "ks", "mai", "ml", "mni", "mr", "ne", "or", "pa", "sa", "sat", "sd", "ta", "te", "ur"],
-      capabilities: {},
+      capabilities: { long_audio: "runtime", segment_timestamps: "runtime", turn_detection: "runtime" },
       license: { code: "MIT", weights: "MIT", gated: true },
       class: "experimental",
       limits: [
         "Needs `language` on every request: the model does not detect the language, and a request without one is refused.",
-        "Audio up to 30 seconds; longer uploads are refused.",
+        "The model takes at most 30 seconds at once; past about a minute its transcripts collapse. VoxBridge cuts longer uploads (up to the server's 30 minutes) at pauses that Silero VAD finds.",
       ],
       voices: [],
       requires: [],
@@ -93,12 +94,15 @@ function models() {
       revision: "87a83efdd6551e038246b6b37836a6264713eec3",
       tasks: ["tts"],
       languages: ["as", "bn", "en", "gu", "hi", "kn", "ml", "mr", "or", "pa", "ta", "te"],
-      capabilities: { streaming: "native" },
+      capabilities: { streaming: "native", voice_cloning: "native" },
       license: { code: "Apache-2.0", weights: "Apache-2.0", gated: false },
       class: "default",
       limits: ["Speed is fixed at 1.0.", "Without `language`, text is read as English (`en`)."],
       voices: ["Ahana", "Vaidehi", "Kayal", "Nakul"],
-      requires: [{ name: "codec", repository: "kyutai/moshiko-pytorch-bf16", revision: "2bfc9ae6e89079a5cc7ed2a68436010d91a3d289", license: "CC-BY-4.0" }],
+      requires: [
+        { name: "codec", repository: "kyutai/moshiko-pytorch-bf16", revision: "2bfc9ae6e89079a5cc7ed2a68436010d91a3d289", license: "CC-BY-4.0" },
+        { name: "speaker_encoder", repository: "aufklarer/SpeechBrain-ECAPA-VoxCeleb-20M-MLX", revision: "e749e6e08557f4a3ceb6ce3bf6f0b79efe592a77", license: "Apache-2.0" },
+      ],
       backends: [
         { platform: "macos-arm64", runtime: "worker", quantization: "bf16", measured: { footprint_mb: 5950, real_time_factor: 0.9, time_to_first_audio_ms: 360 } },
       ],
@@ -335,12 +339,25 @@ const server = createServer((req, res) => {
             max_speech_input_chars: 4096,
             max_speech_body_bytes: 65536,
             max_instructions_chars: 1000,
+            max_recording_bytes: 10 * 1024 * 1024,
+            min_consent_seconds: 1,
+            max_consent_seconds: 60,
+            min_voice_sample_seconds: 3,
+            max_voice_sample_seconds: 30,
+            max_consents: 100,
+            max_voices: 100,
+            max_voice_name_chars: 256,
+            max_voice_transcript_chars: 1000,
           },
         });
       case "GET /v1/audio/voices":
         return json(res, 200, {
           object: "list",
-          data: models().flatMap((m) => m.voices.map((v) => ({ id: v, object: "voice", model: m.id }))),
+          // Then one stored voice, as the server lists them after the models' own.
+          data: [
+            ...models().flatMap((m) => m.voices.map((v) => ({ id: v, object: "voice", model: m.id }))),
+            { id: "voice_0123456789abcdef0123456789abcdef", object: "audio.voice", name: "Asha", created_at: 1766000000 },
+          ],
         });
       case "POST /v1/audio/transcriptions":
         return transcribe(req, res);

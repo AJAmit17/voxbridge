@@ -24,7 +24,7 @@ test("the Models screen shows the listing, marks, and an unavailable model with 
   await expect(conformer.getByText(/Needs\s+language\s+on every request/)).toBeVisible();
 
   const maya = page.getByTestId("model-maya2-native");
-  await expect(maya.locator('.mark[data-mark="native"]')).toHaveText("Native");
+  await expect(maya.locator(".caps li", { hasText: "Streaming" }).locator(".mark")).toHaveText("Native");
   await expect(maya.getByText("kyutai/moshiko-pytorch-bf16")).toBeVisible();
   await expect(maya.getByText(/CC-BY-4\.0/)).toBeVisible();
   await expect(maya.getByText("Loaded now")).toHaveCount(0);
@@ -34,7 +34,12 @@ test("the Models screen shows the listing, marks, and an unavailable model with 
   await expect(maya.getByTestId("weights")).toHaveText("maya-research/maya2-native at 87a83efdd6");
   await expect(maya.getByTestId("measured-macos-arm64")).toHaveText("5,950 MB in memory · real-time factor 0.900 · 360 ms to first audio");
   await expect(conformer.getByText("Must be named on every request")).toBeVisible();
-  await expect(conformer.getByText("30 s", { exact: true })).toBeVisible();
+  // The server cuts longer audio for it: the server's cap holds, in pieces of the model's limit.
+  await expect(conformer.getByText("30 min (the server's cap), cut by the server into pieces of up to 30 s")).toBeVisible();
+  await expect(conformer.locator(".caps li", { hasText: "Long audio" }).locator(".mark")).toHaveAttribute("data-mark", "runtime");
+  // Cloning is the model's, and needs a pinned speaker encoder besides its codec.
+  await expect(maya.locator(".caps li", { hasText: "Voice cloning" }).locator(".mark")).toHaveAttribute("data-mark", "native");
+  await expect(maya.getByText("aufklarer/SpeechBrain-ECAPA-VoxCeleb-20M-MLX")).toBeVisible();
   await expect(page.getByTestId("model-whisper-tiny").getByText("30 min (the server's cap)")).toBeVisible();
 });
 
