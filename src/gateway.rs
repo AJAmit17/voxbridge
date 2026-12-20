@@ -1269,13 +1269,16 @@ mod tests {
             })
             .collect::<Vec<_>>()
             .join("|");
-        // Every delta is padded base64 of whole bytes: 0.1 s chunks of 4800 bytes.
-        assert_eq!(deltas.len(), 10);
+        // Every delta is padded base64 of whole bytes, and together they are the 1 s of audio.
+        // A delta follows each read of the worker's body, so under load two of its 0.1 s chunks
+        // can arrive as one: the count of deltas is not fixed.
         assert!(
-            audio.split('|').all(|a| a.len() == 6400),
+            audio.split('|').all(|a| !a.is_empty() && a.len() % 4 == 0),
             "{}",
             &audio[..80]
         );
+        let bytes: usize = audio.split('|').map(|a| unbase64(a).len()).sum();
+        assert_eq!(bytes, 48_000);
         models.shutdown().await;
     }
 

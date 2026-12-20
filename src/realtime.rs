@@ -2233,24 +2233,19 @@ mod tests {
                 .await
                 .unwrap();
         assert_eq!(next(&mut ws).await["type"], "session.created");
-        // Streams audio and clears it, so the server always has events to send, and never reads
-        // one: the events back up until the server can write no more.
+        // Sends updates the server refuses, each naming a 32 KiB field the error event repeats,
+        // and never reads one: the events back up until the server can write no more. Large
+        // events fill the server's send buffer within a few dozen; Linux grows that buffer on
+        // loopback to megabytes, which small events took longer than the deadline to fill.
         let (mut sink, unread) = ws.split();
         let flood = tokio::spawn(async move {
-            let audio = crate::gateway::base64(&[0u8; 480]);
-            loop {
-                let append = json!({"type": "input_audio_buffer.append", "audio": audio});
-                let clear = json!({"type": "input_audio_buffer.clear"});
-                for event in [append, clear] {
-                    if sink
-                        .send(WsMessage::Text(event.to_string().into()))
-                        .await
-                        .is_err()
-                    {
-                        return;
-                    }
-                }
-            }
+            let update = json!({"type": "session.update", "session": {"x".repeat(32 * 1024): 1}});
+            let update = update.to_string();
+            while sink
+                .send(WsMessage::Text(update.clone().into()))
+                .await
+                .is_ok()
+            {}
         });
 
         // Its slot comes back once the server gives up on it.
