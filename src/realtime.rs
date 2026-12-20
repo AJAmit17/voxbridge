@@ -1581,7 +1581,7 @@ mod tests {
             manifest(
                 "short",
                 &format!(
-                    "{open}\ntasks = [\"stt\"]\nlanguages = [\"en\"]\nmax_audio_seconds = 0.5\ncapabilities = {{ language_detection = \"native\" }}"
+                    "{open}\ntasks = [\"stt\"]\nlanguages = [\"en\"]\nmax_audio_seconds = 0.5\ncapabilities = {{ language_detection = \"native\", long_audio = \"runtime\" }}"
                 ),
                 "whisper.cpp",
             ),

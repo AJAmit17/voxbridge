@@ -211,6 +211,16 @@ impl Manifest {
             self.sample_rate
         );
         ensure!(!self.backends.is_empty(), "field `backends`: empty");
+        // The gateway cuts an upload longer than a speech-to-text model's limit into pieces
+        // (`segment::transcribe`); the listing says so through `long_audio`, which clients such as
+        // the Lab go by to send audio past the limit.
+        ensure!(
+            self.max_audio_seconds.is_none()
+                || !self.has_task(Task::Stt)
+                || self.capabilities.get("long_audio") == Some(&Mark::Runtime),
+            "field `capabilities.long_audio`: a speech-to-text model with `max_audio_seconds` has \
+             longer uploads cut into pieces by VoxBridge, so must declare `long_audio = \"runtime\"`"
+        );
         ensure!(
             self.class != Class::Excluded,
             "field `class`: excluded models are kept out of the registry"
@@ -677,6 +687,7 @@ mod tests {
         languages = ["hi"]
         max_audio_seconds = 60
         license = { code = "MIT", weights = "MIT", gated = true }
+        capabilities = { long_audio = "runtime" }
 
         [[backends]]
         platform = "macos-arm64"
@@ -692,6 +703,10 @@ mod tests {
         assert_eq!(m.max_audio_seconds, Some(60.0));
         assert_eq!(m.effective_max_audio_seconds(), Some(60.0));
         assert!(m.requires_language());
+        // A limit means longer uploads are cut, which the listing must say.
+        let unmarked = ONNX.replace("capabilities = { long_audio = \"runtime\" }", "");
+        let err = Manifest::parse(&unmarked).unwrap_err().to_string();
+        assert!(err.contains("`capabilities.long_audio`"), "{err}");
     }
 
     #[test]
