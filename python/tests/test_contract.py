@@ -877,6 +877,49 @@ def test_a_refused_upload_is_answered_readably(
     assert "message" in answer["error"]
 
 
+@pytest.mark.parametrize(
+    "path, field",
+    [
+        ("/v1/audio/voice_consents", "recording"),
+        ("/v1/audio/voices", "audio_sample"),
+    ],
+)
+@pytest.mark.parametrize(
+    "origin, size, status",
+    [("http://evil.test", 5 * 1024 * 1024, 403), (None, 15 * 1024 * 1024, 413)],
+    ids=["refused-page", "oversized"],
+)
+def test_a_refused_recording_is_answered_readably_and_not_kept(
+    standin_server: str,
+    path: str,
+    field: str,
+    origin: str | None,
+    size: int,
+    status: int,
+) -> None:
+    """The consent and voice uploads behind the same guard and drain as transcription."""
+    consents = get_json(f"{standin_server}/v1/audio/voice_consents?limit=100")["data"]
+    voices = get_json(f"{standin_server}/v1/audio/voices")["data"]
+    boundary = "x"
+    body = (
+        f'--{boundary}\r\nContent-Disposition: form-data; name="name"\r\n\r\nx\r\n'
+        f'--{boundary}\r\nContent-Disposition: form-data; name="language"\r\n\r\nen\r\n'
+        f'--{boundary}\r\nContent-Disposition: form-data; name="{field}"; '
+        'filename="big.wav"\r\n\r\n'
+    ).encode() + bytes(size)
+    headers = {"Content-Type": f"multipart/form-data; boundary={boundary}"}
+    if origin:
+        headers["Origin"] = origin
+    got, answer = raw_post(standin_server, path, body, headers)
+    assert got == status, answer
+    assert "message" in answer["error"]
+    assert (
+        get_json(f"{standin_server}/v1/audio/voice_consents?limit=100")["data"]
+        == consents
+    )
+    assert get_json(f"{standin_server}/v1/audio/voices")["data"] == voices
+
+
 # Live sessions: WS /v1/realtime, through the official client's realtime support, which speaks the
 # transcription form of the protocol when connected with `intent=transcription`.
 

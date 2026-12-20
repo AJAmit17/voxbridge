@@ -2910,6 +2910,42 @@ mod tests {
         assert_eq!(kept.len(), 3, "{kept:?}");
     }
 
+    /// Fails without the bounded drain, as for transcription: the consent and voice uploads are
+    /// refused, or found too large, before their recordings are read, and nothing is kept.
+    #[tokio::test]
+    async fn a_refused_or_oversized_recording_gets_a_readable_answer_and_is_not_kept() {
+        let (standins, _models, base) =
+            server_with("gateway-recording-drain", &[("tone", 10, &[])], CLONES).await;
+        let data = standins.dir.join("data");
+        let before = files(&data);
+        for (path, field) in [
+            ("/v1/audio/voice_consents", "recording"),
+            ("/v1/audio/voices", "audio_sample"),
+        ] {
+            for (origin, length, status) in [
+                (Some("http://evil.test"), 5 * 1024 * 1024, "403"),
+                (None, MAX_RECORDING_BYTES + 5 * 1024 * 1024, "413"),
+            ] {
+                let origin = origin.map_or(String::new(), |o| format!("origin: {o}\r\n"));
+                let head = format!(
+                    "POST {path} HTTP/1.1\r\nhost: {{host}}\r\n{origin}\
+                     content-type: multipart/form-data; boundary=x\r\ncontent-length: {length}\r\n\r\n\
+                     --x\r\nContent-Disposition: form-data; name=\"name\"\r\n\r\nx\r\n\
+                     --x\r\nContent-Disposition: form-data; name=\"{field}\"; filename=\"a.wav\"\r\n\r\n"
+                );
+                let answer = upload_then_read(&base, &head, length - 200).await;
+                assert!(
+                    answer.starts_with(&format!("HTTP/1.1 {status}")),
+                    "{path}: {answer}"
+                );
+                assert!(answer.contains("\"error\""), "{path}: {answer}");
+            }
+        }
+        assert_eq!(files(&data), before);
+        assert!(audit(&data).is_empty());
+        assert!(standins.pids("tone").is_empty(), "a worker started");
+    }
+
     #[tokio::test]
     async fn the_voice_routes_refuse_web_pages_and_foreign_hosts() {
         let (standins, _models, base) =
