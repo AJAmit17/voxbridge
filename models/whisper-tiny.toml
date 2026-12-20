@@ -42,3 +42,17 @@ quantization = "f16"
 # Used for the memory budget.
 [backends.measured]
 footprint_mb = 194
+
+[[backends]]
+platform = "linux-arm64"
+runtime = "whisper.cpp"
+file = "ggml-tiny.bin"
+quantization = "f16"
+
+# Measured 2026-12-20 in a Debian 13 container on Docker Desktop (4 virtual CPUs and 8 GB of an
+# Apple M5), release build, CPU only, the same way for every model on this platform: growth of the
+# server process's peak resident size (VmHWM) from idle to after loading the model and
+# transcribing python/tests/fixtures/jfk.wav four times; the largest of three fresh starts (235, 235, 235 MB).
+# Linux has no footprint(1); the peak is the cautious reading. Used for the memory budget.
+[backends.measured]
+footprint_mb = 235
