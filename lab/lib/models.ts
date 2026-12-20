@@ -160,6 +160,15 @@ export function anyLanguages(models: Model[]): string[] {
 }
 
 /**
+ * The model to pick first for speech: an available one with voices, a default-class one before an
+ * experimental one, which may be gated or large and is the user's to choose.
+ */
+export function defaultSpeaker(models: Model[]): Model | undefined {
+  const usable = models.filter((m) => m.available && m.tasks.includes("tts") && m.voices.length);
+  return usable.find((m) => m.class !== "experimental") ?? usable[0];
+}
+
+/**
  * The model to pick first for transcription: one that can take a request with no language
  * (it detects it), loaded ones first so the first try is quick.
  */

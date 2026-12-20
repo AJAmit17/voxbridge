@@ -7,7 +7,7 @@ import { playback } from "@/lib/browser-audio";
 import { synthesize, type Speech } from "@/lib/client";
 import { speechProblems, textProblems } from "@/lib/constraints";
 import { formatMs, formatRtf } from "@/lib/format";
-import { anyLanguages, type Model } from "@/lib/models";
+import { anyLanguages, defaultSpeaker, type Model } from "@/lib/models";
 import { SAMPLES } from "@/lib/samples";
 import { useObjectUrl } from "@/lib/use-object-url";
 
@@ -226,7 +226,7 @@ export function TextToSpeech({ models }: { models: Model[] }) {
   const [text, setText] = useState(SAMPLES[1].text);
   const [language, setLanguage] = useState(SAMPLES[1].language);
   const [voices, setVoices] = useState<string[]>(() => {
-    const first = tts.find((m) => m.available && m.voices.length);
+    const first = defaultSpeaker(tts);
     return first ? [`${first.id}\u0000${first.voices[0]}`] : [];
   });
   const [live, setLive] = useState(true);

@@ -7,7 +7,7 @@ import { inputWav, playback, toInputRate } from "@/lib/browser-audio";
 import { transcribe, type Transcript } from "@/lib/client";
 import { speechProblems, transcriptionProblems } from "@/lib/constraints";
 import { formatMs, formatPercent, formatRtf } from "@/lib/format";
-import { anyLanguages, defaultTranscriber, type Model } from "@/lib/models";
+import { anyLanguages, defaultSpeaker, defaultTranscriber, type Model } from "@/lib/models";
 import { SAMPLES } from "@/lib/samples";
 import { align, charErrorRate, words, wordErrorRate } from "@/lib/text";
 
@@ -122,7 +122,10 @@ export function RoundTrip({ models }: { models: Model[] }) {
   const stt = models.filter((m) => m.tasks.includes("stt"));
   const [text, setText] = useState(SAMPLES[1].text);
   const [language, setLanguage] = useState(SAMPLES[1].language);
-  const [speaker, setSpeaker] = useState(() => (tts[0] ? `${tts[0].id}\u0000${tts[0].voices[0] ?? ""}` : ""));
+  const [speaker, setSpeaker] = useState(() => {
+    const first = defaultSpeaker(tts) ?? tts[0];
+    return first ? `${first.id}\u0000${first.voices[0] ?? ""}` : "";
+  });
   const [listeners, setListeners] = useState<string[]>(() => {
     const first = defaultTranscriber(stt);
     return first ? [first.id] : [];

@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 
-import { anyLanguages, defaultTranscriber, languageName, parseModelList, sharedLanguages } from "./models";
+import { anyLanguages, defaultSpeaker, defaultTranscriber, languageName, parseModelList, sharedLanguages } from "./models";
 
 describe("parseModelList", () => {
   it("reads the listing leniently", () => {
@@ -68,5 +68,29 @@ describe("defaultTranscriber", () => {
   it("prefers a loaded model", () => {
     expect(defaultTranscriber(listing(["tiny", "conformer"]))?.id).toBe("tiny");
     expect(defaultTranscriber(listing(["conformer"]), "hi")?.id).toBe("conformer");
+  });
+});
+
+describe("defaultSpeaker", () => {
+  const listing = (parler: { class: string; available?: boolean }) =>
+    parseModelList({
+      data: [
+        { id: "indic-parler-tts", tasks: ["tts"], voices: ["Amit"], class: parler.class, available: parler.available ?? true },
+        { id: "maya2-native", tasks: ["tts"], voices: ["Ahana"], class: "default" },
+        { id: "silent", tasks: ["tts"], voices: [], class: "default" },
+      ],
+    });
+
+  it("picks a default-class model before an experimental one listed first", () => {
+    expect(defaultSpeaker(listing({ class: "experimental" }))?.id).toBe("maya2-native");
+  });
+
+  it("takes the first with voices when none is experimental", () => {
+    expect(defaultSpeaker(listing({ class: "default" }))?.id).toBe("indic-parler-tts");
+  });
+
+  it("falls back to an experimental model when it is the only one", () => {
+    const only = parseModelList({ data: [{ id: "x", tasks: ["tts"], voices: ["V"], class: "experimental" }] });
+    expect(defaultSpeaker(only)?.id).toBe("x");
   });
 });
