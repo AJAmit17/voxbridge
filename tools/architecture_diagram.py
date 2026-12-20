@@ -37,6 +37,7 @@ Standard library only.
 import json
 import math
 import sys
+import tomllib
 import zlib
 from pathlib import Path
 
@@ -301,28 +302,48 @@ LIVE_SESSION = dict(key="live", name="3. Live session (WS /v1/realtime)", w=2800
 
 
 # --------------------------------------------------------------------------
-# View 4: processes and memory (Mac, 24 GB, estimates)
+# View 4: processes and memory (Mac, 24 GB)
+
+MODELS = Path(__file__).resolve().parent.parent / "models"
+
+
+def footprint_gb(model):
+    """The measured footprint of `model` on Apple Silicon, from its manifest, in GB."""
+    manifest = tomllib.loads((MODELS / f"{model}.toml").read_text())
+    backend = next(b for b in manifest["backends"] if b["platform"] == "macos-arm64")
+    return backend["measured"]["footprint_mb"] / 1000
+
+
+def size(model):
+    gb = footprint_gb(model)
+    return f"{gb * 1000:.0f} MB (measured)" if gb < 1 else f"{gb:.1f} GB (measured)"
+
+
+# Qwen3-TTS has no manifest yet: its size is the one estimate left.
+QWEN_GB = 3.9
+CORE_GB = sum(footprint_gb(m) for m in ("silero-vad", "whisper-large-v3-turbo", "indic-conformer-600m"))
+LOADED_GB = footprint_gb("whisper-large-v3-turbo") + footprint_gb("indic-conformer-600m") + footprint_gb("maya2-native") + QWEN_GB
 
 PROCESSES_AND_MEMORY = dict(
     key="mem", name="4. Processes and memory", w=3080, h=1520,
     items=[
         T("h1", 40, 24, "Processes and memory: a Mac with 24 GB", 28),
-        T("h2", 40, 70, "Sizes are estimates, to be replaced by measurements, unless marked measured.", 18),
+        T("h2", 40, 70, "Sizes are measured footprints from the model manifests, unless marked estimate.", 18),
 
         G("core", 40, 160, 800, 820, "core", "Rust core process"),
         B("core_sw", 80, 220, 720, 100, "core", "Gateway, session manager, router, registry,\nhardware detector, audio, worker adapter"),
         B("super", 80, 350, 720, 110, "core", "Worker supervisor: starts and ends worker\nprocesses, adds up their memory, keeps them\nin least-recently-used order"),
-        B("m_vad", 80, 520, 720, 80, "core", "Silero VAD on ONNX Runtime: ~2 MB (estimate)"),
-        B("m_whisper", 80, 630, 720, 80, "core", "Whisper large-v3-turbo: ~1.6 GB (estimate)"),
-        B("m_indic", 80, 740, 720, 80, "core", "IndicConformer 600M: ~0.6 GB (estimate)"),
-        T("core_note", 80, 860, "Native models live inside this process:\n~2.2 GB together (estimate).", 16),
+        B("m_vad", 80, 520, 720, 80, "core", f"Silero VAD on ONNX Runtime: {size('silero-vad')}"),
+        B("m_whisper", 80, 630, 720, 80, "core", f"Whisper large-v3-turbo: {size('whisper-large-v3-turbo')}"),
+        B("m_indic", 80, 740, 720, 80, "core", f"IndicConformer 600M: {size('indic-conformer-600m')}"),
+        T("core_note", 80, 860, f"Native models live inside this process:\n{CORE_GB:.1f} GB together (measured).", 16),
 
         G("w1", 1180, 160, 700, 220, "worker", "Worker process 1: mlx-audio server"),
-        B("maya", 1210, 220, 640, 120, "worker", "Maya 2 Native, 8-bit\n~3.3 GB (estimate)"),
+        B("maya", 1210, 220, 640, 120, "worker", f"Maya 2 Native, bf16\n{size('maya2-native')}"),
         G("w2", 1180, 420, 700, 220, "worker", "Worker process 2: mlx-audio server"),
-        B("qwen", 1210, 480, 640, 120, "worker", "Qwen3-TTS, 6-bit\n~3.9 GB (estimate)"),
+        B("qwen", 1210, 480, 640, 120, "worker", f"Qwen3-TTS, 6-bit\n~{QWEN_GB} GB (estimate)"),
         G("w3", 1180, 680, 700, 220, "worker", "Worker process 3: PyTorch worker"),
-        B("parler", 1210, 740, 640, 120, "worker", "Indic Parler-TTS, f32\n~7.6 GB (measured, 24 s of speech)"),
+        B("parler", 1210, 740, 640, 120, "worker", f"Indic Parler-TTS, f32\n{size('indic-parler-tts')}"),
 
         A("super", "w1", "OS: start / end\nthis process", s="r", e="l", sf=0.2, ep=270),
         A("super", "w2", "OS: start / end\nthis process", s="r", e="l", sf=0.5, ep=530),
@@ -331,7 +352,7 @@ PROCESSES_AND_MEMORY = dict(
         G("budget", 2000, 160, 1000, 330, "ext", "Memory budget: 24 GB machine"),
         B("b_models", 2030, 220, 540, 120, "ext", "Models: about 14 GB"),
         B("b_rest", 2590, 220, 380, 120, "ext", "The rest, ~10 GB:\nOS and other apps"),
-        T("b_sum", 2030, 370, "Loaded in this example: 1.6 + 0.6 + 3.3 + 3.9\n= ~9.4 GB; Indic Parler-TTS (7.6 GB) does not fit\nbeside them, so a least-recently-used one is ended", 16),
+        T("b_sum", 2030, 370, f"Loaded in this example: {footprint_gb('whisper-large-v3-turbo'):.1f} + {footprint_gb('indic-conformer-600m'):.1f} + {footprint_gb('maya2-native'):.1f} + {QWEN_GB}\n= {LOADED_GB:.1f} GB; Indic Parler-TTS ({footprint_gb('indic-parler-tts'):.1f} GB) does not fit\nbeside them, so a least-recently-used one is ended", 16),
 
         T("u_head", 2000, 540, "Unload path", 22),
         B("u1", 2200, 590, 600, 90, "core", "A request needs a model whose\nworker process is not running"),
