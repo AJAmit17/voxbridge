@@ -31,3 +31,11 @@ files = ["onnx/model.onnx"]
 # about 1 MB (four sessions, one sample each).
 [backends.measured]
 footprint_mb = 18
+
+# Run in a Debian 13 container on Docker Desktop on an Apple M5 (tools/linux-check.sh): the contract
+# test's live sessions found and transcribed speech with it. Footprint not measured there yet.
+[[backends]]
+platform = "linux-arm64"
+runtime = "onnxruntime"
+quantization = "f32"
+files = ["onnx/model.onnx"]
