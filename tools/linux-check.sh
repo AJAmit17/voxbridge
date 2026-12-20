@@ -13,6 +13,10 @@
 #
 # Environment:
 #   VOXBRIDGE_STT_MODELS  models the contract test transcribes with (default whisper-tiny)
+#   VOXBRIDGE_LIVE_TIMEOUT_SCALE
+#                         how many times longer than on a Mac a live session may take before
+#                         the contract test gives up on it (default 4: the container's CPUs
+#                         alone run whisper-large-v3-turbo several times slower than Metal)
 #   VOXBRIDGE_HF_CACHE    a Hugging Face hub cache directory on this machine to read weights
 #                         from, mounted read-only, instead of downloading into the volume
 #   HF_TOKEN              passed through for gated models; never printed
@@ -29,7 +33,8 @@ set -- --rm --interactive --init \
     --env UV_LINK_MODE=copy \
     --env CARGO_INCREMENTAL=0 \
     --env CARGO_PROFILE_DEV_DEBUG=line-tables-only \
-    --env VOXBRIDGE_STT_MODELS="${VOXBRIDGE_STT_MODELS:-whisper-tiny}"
+    --env VOXBRIDGE_STT_MODELS="${VOXBRIDGE_STT_MODELS:-whisper-tiny}" \
+    --env VOXBRIDGE_LIVE_TIMEOUT_SCALE="${VOXBRIDGE_LIVE_TIMEOUT_SCALE:-4}"
 if [ -n "${VOXBRIDGE_HF_CACHE:-}" ]; then
     set -- "$@" --volume "$VOXBRIDGE_HF_CACHE:/root/.cache/huggingface/hub:ro"
 fi

@@ -821,7 +821,9 @@ def test_a_refused_upload_is_answered_readably(
 # Live sessions: WS /v1/realtime, through the official client's realtime support, which speaks the
 # transcription form of the protocol when connected with `intent=transcription`.
 
-LIVE_TIMEOUT_S = 120
+# Scaled by VOXBRIDGE_LIVE_TIMEOUT_SCALE where the machine is slower: tools/linux-check.sh sets it
+# for its container, whose four virtual CPUs run whisper-large-v3-turbo well under real time.
+LIVE_TIMEOUT_S = 120 * float(os.environ.get("VOXBRIDGE_LIVE_TIMEOUT_SCALE", "1"))
 # 50 ms of 24 kHz 16-bit audio: what LiveKit sends in each append.
 LIVE_CHUNK_BYTES = 2400
 # Words each live transcript must contain. Turn detection cuts the JFK clip at its pauses, and
