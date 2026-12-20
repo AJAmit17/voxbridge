@@ -109,10 +109,16 @@ fn ffmpeg_command() -> Command {
 
 /// An ffmpeg command that encodes 16-bit little-endian mono PCM at `sample_rate`, read from its
 /// standard input, to `format` (`mp3`, `opus`, `aac` or `flac`) on its standard output, writing
-/// each packet as soon as it is encoded. `None` for any other format. Like decoding, it may open
-/// nothing but its own pipes; the caller bounds its run time and kills and reaps it.
+/// each packet as soon as it is encoded; or, for `pcm` at a rate other than OpenAI's 24 kHz,
+/// resamples it to 24 kHz. `None` for any other format, and for `pcm` that is 24 kHz already.
+/// Like decoding, it may open nothing but its own pipes; the caller bounds its run time and kills
+/// and reaps it.
 pub fn encoder_command(format: &str, sample_rate: u32) -> Option<Command> {
+    let pcm_rate = crate::SPEECH_SAMPLE_RATE.to_string();
+    let resample = ["-ar", pcm_rate.as_str()];
     let (codec, container): (&[&str], &str) = match format {
+        // OpenAI's `pcm` has no header and is 24 kHz; clients play it at that rate.
+        "pcm" if sample_rate != crate::SPEECH_SAMPLE_RATE => (&resample, "s16le"),
         "mp3" => (&["-c:a", "libmp3lame", "-b:a", "64k"], "mp3"),
         // Ogg Opus, as OpenAI sends it. Pages are cut every 20 ms rather than every second, so
         // the audio streams.
@@ -411,6 +417,45 @@ mod tests {
             );
         }
         assert!(encoder_command("wav", 24_000).is_none());
+    }
+
+    /// `pcm` from a model at another rate comes out at OpenAI's 24 kHz, the same second long.
+    #[test]
+    fn pcm_at_another_rate_is_resampled_to_24k() {
+        let _encoders = crate::standin::ENCODERS.blocking_lock();
+        assert!(encoder_command("pcm", 24_000).is_none());
+        let pcm: Vec<u8> = (0..44_100)
+            .flat_map(|i| {
+                let t = i as f32 / 44_100.0;
+                (((2.0 * std::f32::consts::PI * 440.0 * t).sin() * 0.5 * 32767.0) as i16)
+                    .to_le_bytes()
+            })
+            .collect();
+        let mut child = encoder_command("pcm", 44_100)
+            .unwrap()
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        let mut stdin = child.stdin.take().unwrap();
+        let feeder = std::thread::spawn(move || stdin.write_all(&pcm));
+        let out = child.wait_with_output().unwrap();
+        feeder.join().unwrap().unwrap();
+        assert!(out.status.success());
+        let samples: Vec<f32> = out
+            .stdout
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|&b| f32::from(i16::from_le_bytes(b)) / 32768.0)
+            .collect();
+        assert!(
+            (23_900..=24_100).contains(&samples.len()),
+            "{}",
+            samples.len()
+        );
+        assert!((rms(&samples) - 0.354).abs() < 0.02, "{}", rms(&samples));
     }
 
     #[test]

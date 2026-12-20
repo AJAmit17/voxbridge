@@ -346,6 +346,7 @@ mod tests {
             input: "hello",
             voice,
             language: Some("en"),
+            instructions: None,
         }
     }
 

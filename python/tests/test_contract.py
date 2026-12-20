@@ -414,10 +414,10 @@ def decode(audio: bytes) -> bytes:
 SPEAKERS = [STANDIN, *TTS_MODELS]
 
 
-def check_speech(pcm: bytes) -> float:
-    """Seconds of 24 kHz 16-bit mono audio in `pcm`, which must be speech-like, not silence."""
+def check_speech(pcm: bytes, rate: int = SPEECH_SAMPLE_RATE) -> float:
+    """Seconds of 16-bit mono audio at `rate` in `pcm`, which must be speech-like, not silence."""
     samples = array.array("h", pcm[: len(pcm) // 2 * 2])
-    seconds = len(samples) / SPEECH_SAMPLE_RATE
+    seconds = len(samples) / rate
     # Each sentence takes a few seconds to say.
     assert 1.5 < seconds < 15, seconds
     rms = math.sqrt(sum(s * s for s in samples) / len(samples)) / 32768
@@ -489,6 +489,13 @@ def test_a_worker_rejection_is_400_with_a_fixed_message(
     assert "secret" not in str(e.value)
 
 
+def model_rate(model: str) -> int:
+    """The rate a model speaks at, which `wav` declares; `pcm` is always 24 kHz."""
+    if model == STANDIN:
+        return SPEECH_SAMPLE_RATE
+    return manifest(model).get("sample_rate", SPEECH_SAMPLE_RATE)
+
+
 @pytest.mark.parametrize("model", SPEAKERS)
 def test_speech_wav(request: pytest.FixtureRequest, model: str) -> None:
     client = speech_client(request, model)
@@ -500,8 +507,49 @@ def test_speech_wav(request: pytest.FixtureRequest, model: str) -> None:
         int.from_bytes(audio[22:24], "little"),
         int.from_bytes(audio[24:28], "little"),
     )
-    assert (channels, rate) == (1, SPEECH_SAMPLE_RATE)
-    check_speech(audio[44:])
+    assert (channels, rate) == (1, model_rate(model))
+    check_speech(audio[44:], rate)
+
+
+INSTRUCTED = [
+    m for m in TTS_MODELS if "instructions" in manifest(m).get("capabilities", {})
+]
+
+
+@pytest.mark.parametrize("model", INSTRUCTED or [None])
+def test_instructions_change_the_delivery(
+    client: openai.OpenAI, model: str | None
+) -> None:
+    """Asked to speak slowly, the model takes longer than asked to speak fast. Speech is sampled,
+    so each is said twice and the totals compared."""
+    if model is None:
+        pytest.skip("no model under test takes instructions")
+    pace = {
+        "slow": "Speaks extremely slowly, pausing for a long time after every word, with very "
+        "clear audio.",
+        "fast": "Speaks extremely fast, rushing through the words, with very clear audio.",
+    }
+    seconds = {}
+    for name, instructions in pace.items():
+        seconds[name] = 0.0
+        for _ in range(2):
+            audio = client.audio.speech.create(
+                **speech_request(model),
+                instructions=instructions,
+                response_format="wav",
+            ).content
+            seconds[name] += check_speech(audio[44:], model_rate(model))
+    assert seconds["slow"] > seconds["fast"], seconds
+
+
+@pytest.mark.parametrize("model", INSTRUCTED or [None])
+def test_instructions_over_the_limit_are_400(
+    client: openai.OpenAI, model: str | None
+) -> None:
+    if model is None:
+        pytest.skip("no model under test takes instructions")
+    with pytest.raises(openai.BadRequestError, match="instructions"):
+        client.audio.speech.create(**speech_request(model), instructions="x" * 1001)
 
 
 @pytest.mark.parametrize("model", SPEAKERS)

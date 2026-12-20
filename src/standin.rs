@@ -20,6 +20,15 @@ impl Standins {
     /// Text-to-speech models `(id, footprint_mb, extra stand-in arguments)`, each with the
     /// voices `Tone`, `fail` and `reject` (the stand-in answers the last two with errors).
     pub fn new(name: &str, models: &[(&str, u64, &[&str])]) -> (Self, Registry) {
+        Self::with_fields(name, models, "")
+    }
+
+    /// As [`Standins::new`], with `fields`, top-level TOML, added to every manifest.
+    pub fn with_fields(
+        name: &str,
+        models: &[(&str, u64, &[&str])],
+        fields: &str,
+    ) -> (Self, Registry) {
         let dir = std::env::temp_dir().join(format!("voxbridge-{name}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(dir.join("models")).unwrap();
@@ -47,6 +56,7 @@ impl Standins {
                 languages = ["en"]
                 voices = ["Tone", "fail", "reject"]
                 license = {{ code = "MIT", weights = "MIT", gated = false }}
+                {fields}
 
                 [[backends]]
                 platform = "{platform}"

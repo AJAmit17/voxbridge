@@ -32,6 +32,10 @@ const MAX_UPLOAD_BYTES: usize = 25 * 1024 * 1024;
 /// OpenAI's own limit on the text of one speech request, in characters.
 const MAX_SPEECH_CHARS: usize = 4096;
 
+/// The longest `instructions` a model with the `instructions` capability takes, in characters:
+/// several times the model cards' own descriptions of a voice, which run to two or three hundred.
+const MAX_INSTRUCTIONS_CHARS: usize = 1000;
+
 /// A speech request is a small JSON object: 4096 characters fit even when every one is escaped.
 const MAX_SPEECH_BODY_BYTES: usize = 64 * 1024;
 
@@ -265,11 +269,24 @@ async fn speak(
             ),
         )
     })?;
-    if body.instructions.as_deref().is_some_and(|i| !i.is_empty()) {
-        return Err(ApiError::invalid(
-            "instructions",
-            format!("model `{id}` does not take instructions"),
-        ));
+    // How to speak, for a model steered by a description of the voice; others take none.
+    let instructions = body
+        .instructions
+        .as_deref()
+        .filter(|i| !i.trim().is_empty());
+    if let Some(instructions) = instructions {
+        if !manifest.capabilities.contains_key("instructions") {
+            return Err(ApiError::invalid(
+                "instructions",
+                format!("model `{id}` does not take instructions"),
+            ));
+        }
+        if instructions.chars().count() > MAX_INSTRUCTIONS_CHARS {
+            return Err(ApiError::invalid(
+                "instructions",
+                format!("`instructions` is longer than {MAX_INSTRUCTIONS_CHARS} characters"),
+            ));
+        }
     }
     let sse = match body.stream_format.as_deref() {
         None | Some("audio") => false,
@@ -281,14 +298,16 @@ async fn speak(
             ));
         }
     };
-    // A server without ffmpeg says so before any worker starts. Nothing is spawned yet.
-    let encoder = audio::encoder_command(format_name, crate::SPEECH_SAMPLE_RATE);
+    // The worker's audio is at the model's own rate. A server without ffmpeg says so before any
+    // worker starts. Nothing is spawned yet.
+    let sample_rate = manifest.sample_rate;
+    let encoder = audio::encoder_command(format_name, sample_rate);
     if encoder.is_some() && !audio::on_path("ffmpeg") {
         return Err(ApiError::invalid(
             "response_format",
             format!(
-                "response_format `{format_name}` needs ffmpeg, which is not installed on the \
-                 server; use wav or pcm"
+                "response_format `{format_name}` needs ffmpeg for model `{id}`, and it is not \
+                 installed on the server; use wav"
             ),
         ));
     }
@@ -315,6 +334,7 @@ async fn speak(
         input: &body.input,
         voice,
         language: body.language.as_deref(),
+        instructions,
     };
     let response = worker.speech(&speech).await.map_err(|e| match e {
         SpeechError::Rejected(message) => ApiError::invalid("input", message),
@@ -324,10 +344,12 @@ async fn speak(
     let (sender, receiver) = mpsc::channel(4);
     let complete = Arc::new(AtomicBool::new(false));
     let delivery = Delivery { sender, sse };
+    // `wav` declares the model's own rate; it streams, so its sizes are unknown.
+    let header = (format == SpeechFormat::Wav).then(|| audio::streaming_wav_header(sample_rate));
     tokio::spawn(stream_speech(
         id.clone(),
         response,
-        format,
+        header,
         encoder,
         delivery,
         complete.clone(),
@@ -353,7 +375,7 @@ async fn speak(
 async fn stream_speech(
     id: String,
     response: reqwest::Response,
-    format: SpeechFormat,
+    header: Option<[u8; 44]>,
     mut encoder: Option<tokio::process::Child>,
     delivery: Delivery,
     complete: Arc<AtomicBool>,
@@ -361,7 +383,7 @@ async fn stream_speech(
 ) {
     let relayed = tokio::time::timeout(
         SYNTHESIS_CAP,
-        relay(response, format, encoder.as_mut(), &delivery),
+        relay(response, header, encoder.as_mut(), &delivery),
     )
     .await
     .unwrap_or_else(|_| Err(anyhow!("stopped after the cap of {SYNTHESIS_CAP:?}")));
@@ -376,18 +398,18 @@ async fn stream_speech(
     drop(in_use);
 }
 
+/// `header` goes first, when there is one and no encoder.
 async fn relay(
     response: reqwest::Response,
-    format: SpeechFormat,
+    header: Option<[u8; 44]>,
     encoder: Option<&mut tokio::process::Child>,
     out: &Delivery,
 ) -> anyhow::Result<()> {
     let mut pcm = response.bytes_stream();
     match encoder {
         None => {
-            if format == SpeechFormat::Wav {
-                out.send(&audio::streaming_wav_header(crate::SPEECH_SAMPLE_RATE))
-                    .await?;
+            if let Some(header) = header {
+                out.send(&header).await?;
             }
             while let Some(chunk) = pcm.next().await {
                 out.send(&chunk.context("reading the worker's audio")?)
@@ -794,7 +816,16 @@ mod tests {
         name: &str,
         models: &[(&str, u64, &[&str])],
     ) -> (Standins, Arc<ModelManager>, String) {
-        let (standins, registry) = Standins::new(name, models);
+        server_with(name, models, "").await
+    }
+
+    /// As [`server`], with `fields` added to every stand-in's manifest.
+    async fn server_with(
+        name: &str,
+        models: &[(&str, u64, &[&str])],
+        fields: &str,
+    ) -> (Standins, Arc<ModelManager>, String) {
+        let (standins, registry) = Standins::with_fields(name, models, fields);
         let models = Arc::new(ModelManager::new(registry, 100, standins.dir.clone()));
         let base = serve(models.clone()).await;
         (standins, models, base)
@@ -884,6 +915,113 @@ mod tests {
         models.shutdown().await;
     }
 
+    /// Fails if the limit is removed: the too-long request would start the worker.
+    #[tokio::test]
+    async fn instructions_reach_a_model_that_takes_them_within_a_bound() {
+        let takes = r#"capabilities = { instructions = "native" }"#;
+        let (standins, models, base) =
+            server_with("gateway-instructions", &[("tone", 10, &[])], takes).await;
+        let over = "a".repeat(MAX_INSTRUCTIONS_CHARS + 1);
+        let response = speak(&base, tone(json!({"instructions": over}))).await;
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        let body: Value = response.json().await.unwrap();
+        assert_eq!(body["error"]["param"], "instructions");
+        assert!(standins.pids("tone").is_empty(), "a worker started");
+
+        // Exactly the limit, counted in characters rather than bytes, reaches the worker as is;
+        // blank instructions are none.
+        let at_limit = "अ".repeat(MAX_INSTRUCTIONS_CHARS);
+        for (given, sent) in [
+            (json!(at_limit), json!(at_limit)),
+            (json!("  "), Value::Null),
+        ] {
+            let body = tone(json!({"response_format": "pcm", "instructions": given}));
+            let response = speak(&base, body).await;
+            assert_eq!(response.status(), StatusCode::OK);
+            response.bytes().await.unwrap();
+            let events = standins.events("tone");
+            assert!(
+                events.contains(&format!("instructions {sent}\n")),
+                "{events}"
+            );
+        }
+        models.shutdown().await;
+    }
+
+    /// A model that speaks at 44.1 kHz: `wav` says so, encoded formats keep the length, and
+    /// `pcm`, which has no header to say so, is OpenAI's 24 kHz.
+    #[tokio::test]
+    async fn speech_at_another_rate_is_labelled_or_resampled() {
+        let _encoders = ENCODERS.lock().await;
+        let wide = &["--sample-rate", "44100"][..];
+        let (_standins, models, base) =
+            server_with("gateway-rate", &[("tone", 10, wide)], "sample_rate = 44100").await;
+
+        let wav = speak(&base, tone(json!({"response_format": "wav"}))).await;
+        let wav = wav.bytes().await.unwrap();
+        assert_eq!(u32::from_le_bytes(wav[24..28].try_into().unwrap()), 44_100);
+        assert_eq!(wav.len(), 44 + 88_200);
+
+        for sse in [false, true] {
+            let mut body = tone(json!({"response_format": "pcm"}));
+            if sse {
+                body["stream_format"] = json!("sse");
+            }
+            let response = speak(&base, body).await;
+            assert_eq!(response.status(), StatusCode::OK);
+            let bytes = response.bytes().await.unwrap();
+            let pcm = if sse {
+                let text = String::from_utf8(bytes.to_vec()).unwrap();
+                let decoded: Vec<u8> = text
+                    .split("\n\n")
+                    .filter_map(|e| e.strip_prefix("data: "))
+                    .map(|e| serde_json::from_str::<Value>(e).unwrap())
+                    .filter(|e| e["type"] == "speech.audio.delta")
+                    .flat_map(|e| unbase64(e["audio"].as_str().unwrap()))
+                    .collect();
+                decoded
+            } else {
+                bytes.to_vec()
+            };
+            // One second at 24 kHz, give or take the resampler's edge.
+            assert!(
+                (47_800..=48_200).contains(&pcm.len()),
+                "sse {sse}: {}",
+                pcm.len()
+            );
+        }
+
+        let mp3 = speak(&base, tone(json!({}))).await.bytes().await.unwrap();
+        let samples = audio::decode(&mp3, &AtomicBool::new(false)).unwrap();
+        assert!(
+            (15_800..=17_200).contains(&samples.len()),
+            "{}",
+            samples.len()
+        );
+        models.shutdown().await;
+    }
+
+    /// Standard base64 back to bytes, for the tests.
+    fn unbase64(text: &str) -> Vec<u8> {
+        const ALPHABET: &[u8; 64] =
+            b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+        let values: Vec<u32> = text
+            .bytes()
+            .filter(|&b| b != b'=')
+            .map(|b| ALPHABET.iter().position(|&a| a == b).unwrap() as u32)
+            .collect();
+        values
+            .chunks(4)
+            .flat_map(|c| {
+                let n = c
+                    .iter()
+                    .enumerate()
+                    .fold(0, |n, (i, v)| n | v << (18 - 6 * i));
+                (0..c.len() - 1).map(move |i| (n >> (16 - 8 * i)) as u8)
+            })
+            .collect()
+    }
+
     #[tokio::test]
     async fn speech_streams_as_server_sent_events() {
         let (_standins, models, base) = server("gateway-sse", &[("tone", 10, &[])]).await;
@@ -936,6 +1074,7 @@ mod tests {
             ("foobar", "Zm9vYmFy"),
         ] {
             assert_eq!(base64(plain.as_bytes()), encoded);
+            assert_eq!(unbase64(encoded), plain.as_bytes());
         }
         assert_eq!(base64(&[0xff, 0xfe, 0xfd]), "//79");
     }
