@@ -305,6 +305,9 @@ class Handler(protocol.Handler):
             return self.error(400, "`input` must be text", code="invalid_input")
         if request.get("response_format", "pcm") != "pcm":
             return self.error(400, "only response_format pcm is supported")
+        # The core sends a stored voice only to a model that declares cloning; this one cannot.
+        if "reference" in request:
+            return self.error(400, "this model does not speak in stored voices")
         try:
             max_steps = step_budget(text)
             caption = description(request.get("voice"), request.get("instructions"))

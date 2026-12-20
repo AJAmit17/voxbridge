@@ -26,6 +26,7 @@ VoxBridge downloads model weights from their publishers at run time and does not
 Maya 2 Native by Maya Research, Apache-2.0 (code and weights). To speak, it decodes audio with Kyutai's Mimi codec:
 
 - **Mimi codec weights** — CC-BY-4.0, by Kyutai (https://huggingface.co/kyutai/mimi). The worker loads the file `tokenizer-e351c8d8-checkpoint125.safetensors` from `kyutai/moshiko-pytorch-bf16` at revision `2bfc9ae6e89079a5cc7ed2a68436010d91a3d289`, unmodified. License: https://creativecommons.org/licenses/by/4.0/
+- **SpeechBrain ECAPA-TDNN speaker encoder** — Apache License 2.0: an MLX export (`aufklarer/SpeechBrain-ECAPA-VoxCeleb-20M-MLX`, revision `e749e6e08557f4a3ceb6ce3bf6f0b79efe592a77`, its LICENSE file) of SpeechBrain's `speechbrain/spkrec-ecapa-voxceleb`. The worker loads its `model.safetensors`, unmodified, to speak in a stored voice.
 
 ### IndicConformer 600M multilingual (`indic-conformer-600m`)
 

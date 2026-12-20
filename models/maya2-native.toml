@@ -34,6 +34,15 @@ repository = "kyutai/moshiko-pytorch-bf16"
 revision = "2bfc9ae6e89079a5cc7ed2a68436010d91a3d289"
 license = "CC-BY-4.0"
 
+# Cloning reads a speaker embedding with SpeechBrain's ECAPA-TDNN, which mlx-audio's port otherwise
+# downloads at whatever revision is newest. Apache-2.0: the export's LICENSE file and card metadata
+# (Hugging Face, 2026-12-20).
+[[requires]]
+name = "speaker_encoder"
+repository = "aufklarer/SpeechBrain-ECAPA-VoxCeleb-20M-MLX"
+revision = "e749e6e08557f4a3ceb6ce3bf6f0b79efe592a77"
+license = "Apache-2.0"
+
 # The model also clones voices from reference audio. VoxBridge does not serve cloning yet (it
 # needs stored consent records), so the capability is left out.
 [capabilities]
@@ -48,6 +57,7 @@ command = [
     "python", "workers/maya2.py",
     "--repository", "{repository}", "--revision", "{revision}",
     "--codec", "{codec.repository}", "--codec-revision", "{codec.revision}",
+    "--speaker-encoder", "{speaker_encoder.repository}", "--speaker-encoder-revision", "{speaker_encoder.revision}",
 ]
 quantization = "bf16"
 
