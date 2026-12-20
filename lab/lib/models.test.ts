@@ -25,6 +25,11 @@ describe("parseModelList", () => {
     expect(m.max_audio_seconds).toBeNull();
   });
 
+  it("keeps the voice activity detector's task", () => {
+    const [m] = parseModelList({ data: [{ id: "silero-vad", tasks: ["vad"] }] });
+    expect(m.tasks).toEqual(["vad"]);
+  });
+
   it("returns nothing for a malformed listing", () => {
     expect(parseModelList(null)).toEqual([]);
     expect(parseModelList({ data: "x" })).toEqual([]);

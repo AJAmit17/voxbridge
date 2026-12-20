@@ -1,7 +1,7 @@
 // The shape of `GET /v1/audio/models`, read leniently: a field the server leaves out (or a future
 // field it adds) must not break the Lab.
 
-export type Task = "stt" | "tts";
+export type Task = "stt" | "tts" | "vad";
 export type Mark = "native" | "runtime" | "experimental";
 
 export interface Requirement {
@@ -66,7 +66,7 @@ export function parseModel(raw: unknown): Model | null {
   const license = record(m.license);
   return {
     id: m.id,
-    tasks: strings(m.tasks).filter((t): t is Task => t === "stt" || t === "tts"),
+    tasks: strings(m.tasks).filter((t): t is Task => t === "stt" || t === "tts" || t === "vad"),
     languages: strings(m.languages),
     voices: strings(m.voices),
     capabilities,
@@ -119,6 +119,7 @@ export function parseModelList(raw: unknown): Model[] {
 export const TASK_NAMES: Record<Task, string> = {
   stt: "Speech to text",
   tts: "Text to speech",
+  vad: "Voice activity detection",
 };
 
 const english = typeof Intl !== "undefined" ? new Intl.DisplayNames(["en"], { type: "language" }) : null;
