@@ -1,0 +1,10 @@
+.git
+.claude
+CLAUDE.md
+target
+python/.venv
+**/__pycache__
+**/.pytest_cache
+**/.ruff_cache
+scratch
+bench-runs
