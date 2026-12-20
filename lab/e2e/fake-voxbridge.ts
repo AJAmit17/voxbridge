@@ -5,7 +5,11 @@
 //     server runs without `--experimental indic-conformer-600m`;
 //   - whisper-large-v3-turbo answers its first two transcriptions with 503 and `Retry-After: 1`,
 //     as a model still loading does;
-//   - speech streams 24 kHz 16-bit PCM in 100 ms pieces, 80 ms apart, so streaming is visible;
+//   - speech streams 24 kHz 16-bit PCM in 100 ms pieces, 80 ms apart, so streaming is visible, as
+//     raw bytes or as server-sent events; maya2-native is not loaded at first, and its first
+//     request is held 600 ms and answered with `voxbridge-load-ms: 600`, as a cold load is;
+//   - text containing "[cut]" is cut off halfway: the event stream ends without its done event;
+//   - indic-parler-tts (opted in) takes `instructions`; the last ones received are in /__requests;
 //   - a transcription of `round-trip.wav` returns the text last spoken (whisper-tiny verbatim,
 //     whisper-large-v3-turbo without its last word), so a round trip has something to compare.
 //
@@ -22,6 +26,8 @@ function models() {
     {
       id: "whisper-tiny",
       object: "model",
+      repository: "ggerganov/whisper.cpp",
+      revision: "5359861c739e955e79d9a303bcbc70fb988958b1",
       tasks: ["stt"],
       languages: WHISPER_LANGUAGES,
       capabilities: { language_detection: "native", segment_timestamps: "native" },
@@ -30,8 +36,9 @@ function models() {
       limits: ["Language detection listens to the first 30 seconds only."],
       voices: [],
       requires: [],
-      backends: [{ platform: "macos-arm64", runtime: "whisper.cpp", quantization: "f16" }],
-      max_audio_seconds: null,
+      backends: [{ platform: "macos-arm64", runtime: "whisper.cpp", quantization: "f16", measured: { footprint_mb: 194 } }],
+      max_audio_seconds: 1800,
+      requires_language: false,
       available: true,
       unavailable_reason: null,
       loaded: state.loaded.has("whisper-tiny"),
@@ -39,6 +46,8 @@ function models() {
     {
       id: "whisper-large-v3-turbo",
       object: "model",
+      repository: "ggerganov/whisper.cpp",
+      revision: "5359861c739e955e79d9a303bcbc70fb988958b1",
       tasks: ["stt"],
       languages: WHISPER_LANGUAGES,
       capabilities: { language_detection: "native", segment_timestamps: "native" },
@@ -47,8 +56,9 @@ function models() {
       limits: ["Language detection listens to the first 30 seconds only."],
       voices: [],
       requires: [],
-      backends: [{ platform: "macos-arm64", runtime: "whisper.cpp", quantization: "f16" }],
-      max_audio_seconds: null,
+      backends: [{ platform: "macos-arm64", runtime: "whisper.cpp", quantization: "f16", measured: { footprint_mb: 1765 } }],
+      max_audio_seconds: 1800,
+      requires_language: false,
       available: true,
       unavailable_reason: null,
       loaded: state.loaded.has("whisper-large-v3-turbo"),
@@ -56,6 +66,8 @@ function models() {
     {
       id: "indic-conformer-600m",
       object: "model",
+      repository: "ai4bharat/indic-conformer-600m-multilingual",
+      revision: "2a77d305038dfc502fd9464e7d028b90381976cb",
       tasks: ["stt"],
       languages: ["as", "bn", "brx", "doi", "gu", "hi", "kn", "kok", "ks", "mai", "ml", "mni", "mr", "ne", "or", "pa", "sa", "sat", "sd", "ta", "te", "ur"],
       capabilities: {},
@@ -67,8 +79,9 @@ function models() {
       ],
       voices: [],
       requires: [],
-      backends: [{ platform: "macos-arm64", runtime: "onnxruntime", quantization: "f32" }],
+      backends: [{ platform: "macos-arm64", runtime: "onnxruntime", quantization: "f32", measured: { footprint_mb: 2359, real_time_factor: 0.016 } }],
       max_audio_seconds: 30,
+      requires_language: true,
       available: false,
       unavailable_reason: "`indic-conformer-600m` is experimental; start the server with `--experimental indic-conformer-600m` to use it",
       loaded: false,
@@ -76,6 +89,8 @@ function models() {
     {
       id: "maya2-native",
       object: "model",
+      repository: "maya-research/maya2-native",
+      revision: "87a83efdd6551e038246b6b37836a6264713eec3",
       tasks: ["tts"],
       languages: ["as", "bn", "en", "gu", "hi", "kn", "ml", "mr", "or", "pa", "ta", "te"],
       capabilities: { streaming: "native" },
@@ -84,11 +99,34 @@ function models() {
       limits: ["Speed is fixed at 1.0.", "Without `language`, text is read as English (`en`)."],
       voices: ["Ahana", "Vaidehi", "Kayal", "Nakul"],
       requires: [{ name: "codec", repository: "kyutai/moshiko-pytorch-bf16", revision: "2bfc9ae6e89079a5cc7ed2a68436010d91a3d289", license: "CC-BY-4.0" }],
-      backends: [{ platform: "macos-arm64", runtime: "worker", quantization: "bf16" }],
+      backends: [
+        { platform: "macos-arm64", runtime: "worker", quantization: "bf16", measured: { footprint_mb: 5950, real_time_factor: 0.9, time_to_first_audio_ms: 360 } },
+      ],
       max_audio_seconds: null,
+      requires_language: false,
       available: true,
       unavailable_reason: null,
       loaded: state.loaded.has("maya2-native"),
+    },
+    {
+      id: "indic-parler-tts",
+      object: "model",
+      repository: "ai4bharat/indic-parler-tts",
+      revision: "660bc53c64ae83150613264111708a0465211237",
+      tasks: ["tts"],
+      languages: ["bn", "en", "hi", "kn", "ta", "te"],
+      capabilities: { instructions: "native" },
+      license: { code: "Apache-2.0", weights: "Apache-2.0", gated: true },
+      class: "experimental",
+      limits: ["`instructions` up to 1000 characters."],
+      voices: ["Rohit", "Divya"],
+      requires: [],
+      backends: [{ platform: "macos-arm64", runtime: "worker", quantization: "f32", measured: { footprint_mb: 7630, real_time_factor: 1.9 } }],
+      max_audio_seconds: null,
+      requires_language: false,
+      available: true,
+      unavailable_reason: null,
+      loaded: state.loaded.has("indic-parler-tts"),
     },
   ];
 }
@@ -100,12 +138,20 @@ interface State {
   lastSpoken: string;
   /** API requests received, so tests can tell that a refused request never arrived. */
   requests: number;
+  /** The `instructions` of the last speech request, or null when it had none. */
+  lastInstructions: string | null;
 }
 
 let state: State = fresh();
 
 function fresh(): State {
-  return { loaded: new Set(["whisper-tiny"]), starting: new Map([["whisper-large-v3-turbo", 2]]), lastSpoken: "", requests: 0 };
+  return {
+    loaded: new Set(["whisper-tiny", "indic-parler-tts"]),
+    starting: new Map([["whisper-large-v3-turbo", 2]]),
+    lastSpoken: "",
+    requests: 0,
+    lastInstructions: null,
+  };
 }
 
 function json(res: ServerResponse, status: number, body: unknown, headers: Record<string, string> = {}) {
@@ -146,8 +192,19 @@ function stillStarting(res: ServerResponse, model: string): boolean {
     fail(res, 503, "the model is still starting; try again shortly", null, { "retry-after": "1" });
     return true;
   }
-  state.loaded.add(model);
   return false;
+}
+
+/**
+ * Milliseconds this request waits for `model` to load: none once it is loaded; the tail of the
+ * start for the request that sees a slow start finish; a 600 ms load for any other cold model.
+ */
+async function load(model: string): Promise<number> {
+  if (state.loaded.has(model)) return 0;
+  state.loaded.add(model);
+  if (state.starting.has(model)) return 700;
+  await new Promise((r) => setTimeout(r, 600));
+  return 600;
 }
 
 function find(res: ServerResponse, id: unknown, task: "stt" | "tts", doing: string) {
@@ -183,6 +240,7 @@ async function transcribe(req: IncomingMessage, res: ServerResponse) {
   if (seconds === null) return fail(res, 400, "could not decode the audio file", "file");
   if (seconds < 0.1) return fail(res, 400, "audio is shorter than 0.1 seconds", "file");
   if (stillStarting(res, model.id)) return;
+  const loadMs = await load(model.id);
   await new Promise((r) => setTimeout(r, 120));
   const name = (file as File).name ?? "";
   let text: string;
@@ -195,7 +253,7 @@ async function transcribe(req: IncomingMessage, res: ServerResponse) {
         ? " And so my fellow Americans ask not what your country can do for you, ask what you can do for your country."
         : " And so, my fellow Americans, ask not what your country can do for you; ask what you can do for your country.";
   }
-  json(res, 200, { task: "transcribe", language: language ?? "en", duration: seconds, text, segments: [] });
+  json(res, 200, { task: "transcribe", language: language ?? "en", duration: seconds, text, segments: [] }, { "voxbridge-load-ms": String(loadMs) });
 }
 
 async function speak(req: IncomingMessage, res: ServerResponse) {
@@ -216,24 +274,44 @@ async function speak(req: IncomingMessage, res: ServerResponse) {
   }
   const format = (input.response_format as string | undefined) ?? "mp3";
   if (format !== "pcm" && format !== "wav") return fail(res, 400, "the fake VoxBridge speaks pcm and wav only", "response_format");
+  const sse = input.stream_format === "sse";
+  if (input.stream_format !== undefined && input.stream_format !== "audio" && !sse) {
+    return fail(res, 400, `stream_format \`${String(input.stream_format)}\` is not supported; use audio or sse`, "stream_format");
+  }
+  const instructions = typeof input.instructions === "string" && input.instructions.trim() ? input.instructions : null;
+  if (instructions !== null && !("instructions" in model.capabilities)) {
+    return fail(res, 400, `model \`${model.id}\` does not take instructions`, "instructions");
+  }
+  if (instructions !== null && [...instructions].length > 1000) return fail(res, 400, "`instructions` is longer than 1000 characters", "instructions");
   if (stillStarting(res, model.id)) return;
+  const loadMs = await load(model.id);
   state.lastSpoken = text;
+  state.lastInstructions = instructions;
 
-  res.writeHead(200, { "content-type": format === "pcm" ? "audio/pcm" : "audio/wav" });
+  res.writeHead(200, {
+    "content-type": sse ? "text/event-stream" : format === "pcm" ? "audio/pcm" : "audio/wav",
+    "voxbridge-load-ms": String(loadMs),
+    ...(format === "pcm" ? { "voxbridge-sample-rate": "24000", "voxbridge-channels": "1" } : {}),
+  });
   const rate = 24_000;
   const pieces = 12;
   const perPiece = rate / 10;
+  // Cut off as a failed synthesis is: the stream ends, without its done event.
+  const sent = text.includes("[cut]") ? pieces / 2 : pieces;
   let closed = false;
   res.on("close", () => (closed = true));
-  for (let p = 0; p < pieces && !closed; p++) {
+  for (let p = 0; p < sent && !closed; p++) {
     const chunk = Buffer.alloc(perPiece * 2);
     for (let i = 0; i < perPiece; i++) {
       const t = (p * perPiece + i) / rate;
       const envelope = Math.sin((Math.PI * (p * perPiece + i)) / (pieces * perPiece));
       chunk.writeInt16LE(Math.round(Math.sin(2 * Math.PI * 220 * t) * envelope * 0.4 * 0x7fff), i * 2);
     }
-    res.write(chunk);
+    res.write(sse ? `data: ${JSON.stringify({ type: "speech.audio.delta", audio: chunk.toString("base64") })}\n\n` : chunk);
     await new Promise((r) => setTimeout(r, 80));
+  }
+  if (sse && sent === pieces) {
+    res.write(`data: ${JSON.stringify({ type: "speech.audio.done", usage: { input_tokens: 0, output_tokens: 0, total_tokens: 0 } })}\n\n`);
   }
   res.end();
 }
@@ -247,7 +325,18 @@ const server = createServer((req, res) => {
       case "GET /health":
         return json(res, 200, { status: "ok" });
       case "GET /v1/audio/models":
-        return json(res, 200, { object: "list", data: models() });
+        return json(res, 200, {
+          object: "list",
+          data: models(),
+          server_limits: {
+            max_upload_bytes: 25 * 1024 * 1024,
+            min_audio_seconds: 0.1,
+            max_audio_seconds: 1800,
+            max_speech_input_chars: 4096,
+            max_speech_body_bytes: 65536,
+            max_instructions_chars: 1000,
+          },
+        });
       case "GET /v1/audio/voices":
         return json(res, 200, {
           object: "list",
@@ -258,7 +347,7 @@ const server = createServer((req, res) => {
       case "POST /v1/audio/speech":
         return speak(req, res);
       case "GET /__requests":
-        return json(res, 200, { requests: state.requests });
+        return json(res, 200, { requests: state.requests, lastInstructions: state.lastInstructions });
       case "POST /__reset":
         state = fresh();
         return json(res, 200, { ok: true });

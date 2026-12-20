@@ -19,6 +19,7 @@ the `samples/jfk.wav` clip shipped by github.com/ggml-org/whisper.cpp. Fixture
 
 import array
 import base64
+import http.client
 import io
 import json
 import math
@@ -33,6 +34,7 @@ import threading
 import time
 import tomllib
 import urllib.error
+import urllib.parse
 import urllib.request
 import wave
 from collections.abc import Iterator
@@ -503,6 +505,41 @@ def model_rate(model: str) -> int:
     return manifest(model).get("sample_rate", SPEECH_SAMPLE_RATE)
 
 
+@pytest.mark.parametrize("model", STT_MODELS)
+def test_transcription_says_how_long_loading_took(
+    client: openai.OpenAI, model: str
+) -> None:
+    loads = []
+    for _ in range(2):
+        with CLIPS[clip_language(model)][0].open("rb") as f:
+            raw = client.audio.transcriptions.with_raw_response.create(
+                model=model, file=f, **language_argument(model)
+            )
+        loads.append(int(raw.headers["voxbridge-load-ms"]))
+        assert contains_expected_words(model, raw.parse().text)
+    # The first may have loaded the model; the second found it in memory.
+    assert loads[0] >= 0 and loads[1] < 50, loads
+
+
+@pytest.mark.parametrize("stream_format", ["audio", "sse"])
+def test_pcm_speech_states_its_rate_and_channels(
+    standin_client: openai.OpenAI, stream_format: str
+) -> None:
+    with standin_client.audio.speech.with_streaming_response.create(
+        **speech_request(STANDIN), response_format="pcm", stream_format=stream_format
+    ) as response:
+        assert response.headers["voxbridge-sample-rate"] == str(SPEECH_SAMPLE_RATE)
+        assert response.headers["voxbridge-channels"] == "1"
+        assert int(response.headers["voxbridge-load-ms"]) >= 0
+        response.read()
+    # Formats that describe themselves carry no such headers.
+    with standin_client.audio.speech.with_streaming_response.create(
+        **speech_request(STANDIN), response_format="wav"
+    ) as response:
+        assert "voxbridge-sample-rate" not in response.headers
+        response.read()
+
+
 @pytest.mark.parametrize("model", SPEAKERS)
 def test_speech_wav(request: pytest.FixtureRequest, model: str) -> None:
     client = speech_client(request, model)
@@ -694,16 +731,101 @@ def test_models_lists_every_manifest(server: str) -> None:
             "available",
             "unavailable_reason",
             "loaded",
+            "repository",
+            "revision",
+            "requires_language",
         }
     # Weights a model needs from other repositories are listed with their own license.
     maya = next(m for m in listed if m["id"] == TTS_MODEL)
     assert maya["requires"] == manifest(TTS_MODEL)["requires"]
 
 
+def test_models_state_pins_measurements_and_what_a_request_needs(server: str) -> None:
+    """What a client would otherwise read from manifest files: the pinned weights, each
+    backend's measured numbers, whether `language` is required, the longest audio taken."""
+    for model in get_json(f"{server}/v1/audio/models")["data"]:
+        m = manifest(model["id"])
+        assert (model["repository"], model["revision"]) == (
+            m["repository"],
+            m["revision"],
+        )
+        assert [b["measured"] for b in model["backends"]] == [
+            b.get("measured") for b in m["backends"]
+        ]
+        stt = "stt" in m["tasks"]
+        detects = "language_detection" in m.get("capabilities", {})
+        assert model["requires_language"] == (stt and not detects)
+        if stt:
+            assert model["max_audio_seconds"] == min(
+                m.get("max_audio_seconds", 1800), 1800
+            )
+        else:
+            assert model["max_audio_seconds"] is None
+
+
+def test_models_state_the_server_limits(
+    standin_client: openai.OpenAI, standin_server: str
+) -> None:
+    limits = get_json(f"{standin_server}/v1/audio/models")["server_limits"]
+    assert limits == {
+        "max_upload_bytes": 25 * 1024 * 1024,
+        "min_audio_seconds": 0.1,
+        "max_audio_seconds": 1800,
+        "max_speech_input_chars": 4096,
+        "max_speech_body_bytes": 64 * 1024,
+        "max_instructions_chars": 1000,
+    }
+    # The stated limit is the one held to, on a model this platform serves (the upload limit is
+    # held in test_a_refused_upload_is_answered_readably).
+    with pytest.raises(openai.BadRequestError, match="4096"):
+        too_long = "x" * (limits["max_speech_input_chars"] + 1)
+        standin_client.audio.speech.create(
+            **(speech_request(STANDIN) | {"input": too_long})
+        )
+
+
+def raw_post(base: str, path: str, body: bytes, headers: dict) -> tuple[int, dict]:
+    """POST `body` as Python's `http.client` does: all of it before reading the answer."""
+    url = urllib.parse.urlsplit(base)
+    conn = http.client.HTTPConnection(url.hostname, url.port, timeout=60)
+    try:
+        conn.request("POST", path, body, headers)
+        response = conn.getresponse()
+        return response.status, json.loads(response.read())
+    finally:
+        conn.close()
+
+
+@pytest.mark.parametrize(
+    "origin, size, status",
+    [("http://evil.test", 20 * 1024 * 1024, 403), (None, 30 * 1024 * 1024, 413)],
+    ids=["refused-page", "oversized"],
+)
+def test_a_refused_upload_is_answered_readably(
+    server: str, origin: str | None, size: int, status: int
+) -> None:
+    """Refused before or while the upload is read, the client still reads the answer rather
+    than a broken pipe."""
+    boundary = "x"
+    body = (
+        f'--{boundary}\r\nContent-Disposition: form-data; name="model"\r\n\r\n'
+        f"{STT_MODELS[0]}\r\n--{boundary}\r\nContent-Disposition: form-data; "
+        'name="file"; filename="big.wav"\r\n\r\n'
+    ).encode() + bytes(size)
+    headers = {"Content-Type": f"multipart/form-data; boundary={boundary}"}
+    if origin:
+        headers["Origin"] = origin
+    got, answer = raw_post(server, "/v1/audio/transcriptions", body, headers)
+    assert got == status, answer
+    assert "message" in answer["error"]
+
+
 # Live sessions: WS /v1/realtime, through the official client's realtime support, which speaks the
 # transcription form of the protocol when connected with `intent=transcription`.
 
-LIVE_TIMEOUT_S = 120
+# Scaled by VOXBRIDGE_LIVE_TIMEOUT_SCALE where the machine is slower: tools/linux-check.sh sets it
+# for its container, whose four virtual CPUs run whisper-large-v3-turbo well under real time.
+LIVE_TIMEOUT_S = 120 * float(os.environ.get("VOXBRIDGE_LIVE_TIMEOUT_SCALE", "1"))
 # 50 ms of 24 kHz 16-bit audio: what LiveKit sends in each append.
 LIVE_CHUNK_BYTES = 2400
 # Words each live transcript must contain. Turn detection cuts the JFK clip at its pauses, and

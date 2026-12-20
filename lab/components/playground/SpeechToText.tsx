@@ -5,10 +5,10 @@ import { useRef, useState } from "react";
 import { transcribe, type Transcript } from "@/lib/client";
 import { transcriptionProblems } from "@/lib/constraints";
 import { formatMs, formatRtf } from "@/lib/format";
-import { anyLanguages, defaultTranscriber, type Model } from "@/lib/models";
+import { anyLanguages, defaultTranscriber, type Model, type ServerLimits } from "@/lib/models";
 
 import { ClipInput, type Clip } from "./ClipInput";
-import { Metric, PhaseLabel, StartingNotice, type Phase } from "./parts";
+import { afterLoading, LoadingMetric, Metric, PhaseLabel, StartingNotice, TimingNote, type Phase } from "./parts";
 import { LanguageSelect, ModelOption } from "./pickers";
 
 interface Run {
@@ -26,7 +26,8 @@ interface Run {
 export function TranscriptCard({ run }: { run: Run }) {
   const { phase, result } = run;
   const duration = result?.durationS ?? run.durationS;
-  const rtf = result && duration ? result.elapsedMs / 1000 / duration : null;
+  const took = afterLoading(result?.elapsedMs, result?.loadMs);
+  const rtf = took !== null && duration ? took / 1000 / duration : null;
   return (
     <article className="result" data-state={phase.kind} data-testid={`transcript-${run.model}`} aria-label={`Transcript from ${run.model}`}>
       <div className="result-head">
@@ -47,22 +48,25 @@ export function TranscriptCard({ run }: { run: Run }) {
             {result.text.trim() || <span className="placeholder">No speech was recognised.</span>}
           </p>
           <dl className="metrics">
-            <Metric label="Took" value={formatMs(result.elapsedMs)} title="From sending the request to the full transcript, through the Lab's proxy" />
+            <LoadingMetric loadMs={result.loadMs} />
+            <Metric
+              label="Took"
+              value={formatMs(took)}
+              title="From sending the request, or from the model being loaded for it, to the full transcript, through the Lab's proxy"
+            />
             <Metric label="Audio" value={duration ? `${duration.toFixed(1)} s` : "—"} />
             <Metric label="Real-time factor" value={formatRtf(rtf)} title="Time taken ÷ audio length; below 1 is faster than real time" />
             <Metric label="Language" value={result.language ?? run.language ?? "—"} />
             {result.waitedS > 0 && <Metric label="Waited to load" value={`${result.waitedS} s`} />}
           </dl>
-          {run.cold && (
-        <p className="footnote">The model was not in memory when this was sent, so these times include loading it.</p>
-      )}
+          <TimingNote cold={run.cold} loadMs={result.loadMs} />
         </>
       )}
     </article>
   );
 }
 
-export function SpeechToText({ models }: { models: Model[] }) {
+export function SpeechToText({ models, limits }: { models: Model[]; limits: ServerLimits }) {
   const stt = models.filter((m) => m.tasks.includes("stt"));
   const [clip, setClip] = useState<Clip | null>(null);
   const [language, setLanguage] = useState("");
@@ -77,7 +81,7 @@ export function SpeechToText({ models }: { models: Model[] }) {
   const chosen = stt.filter((m) => selected.includes(m.id) && m.available);
   const languages = anyLanguages(chosen.length ? chosen : stt.filter((m) => m.available));
   const clipFacts = clip ? { durationS: clip.durationS, sizeBytes: clip.sizeBytes } : null;
-  const ready = chosen.filter((m) => transcriptionProblems(m, language || null, clipFacts).length === 0);
+  const ready = chosen.filter((m) => transcriptionProblems(m, language || null, clipFacts, limits).length === 0);
 
   function update(model: string, change: Partial<Run>) {
     setRuns((rs) => rs.map((r) => (r.model === model ? { ...r, ...change } : r)));
@@ -90,7 +94,7 @@ export function SpeechToText({ models }: { models: Model[] }) {
     setRunning(true);
     const lang = language || null;
     const plan: Run[] = chosen.map((m) => {
-      const reasons = transcriptionProblems(m, lang, clipFacts);
+      const reasons = transcriptionProblems(m, lang, clipFacts, limits);
       return {
         model: m.id,
         phase: reasons.length ? { kind: "skipped", reasons } : { kind: "queued" },
@@ -156,7 +160,7 @@ export function SpeechToText({ models }: { models: Model[] }) {
                 model={m}
                 checked={selected.includes(m.id)}
                 onChange={(on) => setSelected((s) => (on ? [...s, m.id] : s.filter((id) => id !== m.id)))}
-                problems={transcriptionProblems(m, language || null, clipFacts)}
+                problems={transcriptionProblems(m, language || null, clipFacts, limits)}
               />
             ))}
           </div>

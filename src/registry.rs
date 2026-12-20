@@ -159,11 +159,14 @@ pub enum Runtime {
 }
 
 /// Numbers from a run on the backend's platform; each is absent until measured.
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct Measured {
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub footprint_mb: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub real_time_factor: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub time_to_first_audio_ms: Option<f64>,
 }
 
@@ -293,6 +296,20 @@ impl Manifest {
 
     pub fn has_task(&self, task: Task) -> bool {
         self.tasks.contains(&task)
+    }
+
+    /// Whether a transcription must name its `language`: a speech-to-text model that does not
+    /// detect one.
+    pub fn requires_language(&self) -> bool {
+        self.has_task(Task::Stt) && !self.capabilities.contains_key("language_detection")
+    }
+
+    /// The longest audio a speech-to-text model takes here, in seconds: its own limit or the
+    /// server's, whichever is lower. `None` for a model that takes no audio.
+    pub fn effective_max_audio_seconds(&self) -> Option<f64> {
+        let server = f64::from(crate::audio::MAX_AUDIO_SECONDS);
+        self.has_task(Task::Stt)
+            .then(|| self.max_audio_seconds.map_or(server, |own| own.min(server)))
     }
 
     /// The backend for the platform this server runs on, if the model has run here and, when
@@ -663,6 +680,28 @@ mod tests {
         assert_eq!(m.backends[0].runtime, Runtime::OnnxRuntime);
         assert_eq!(m.backends[0].files.len(), 2);
         assert_eq!(m.max_audio_seconds, Some(60.0));
+        assert_eq!(m.effective_max_audio_seconds(), Some(60.0));
+        assert!(m.requires_language());
+    }
+
+    #[test]
+    fn states_what_a_transcription_needs() {
+        let detects = VALID.replace(
+            "segment_timestamps = \"native\"",
+            "segment_timestamps = \"native\"\nlanguage_detection = \"native\"",
+        );
+        let whisper = Manifest::parse(&detects).unwrap();
+        assert!(!whisper.requires_language());
+        // No limit of its own: the server's 30 minutes.
+        assert_eq!(whisper.effective_max_audio_seconds(), Some(1800.0));
+        let over =
+            Manifest::parse(&ONNX.replace("max_audio_seconds = 60", "max_audio_seconds = 7200"))
+                .unwrap();
+        assert_eq!(over.effective_max_audio_seconds(), Some(1800.0));
+        // Speech models take no audio and no language.
+        let speaker = Manifest::parse(WORKER).unwrap();
+        assert!(!speaker.requires_language());
+        assert_eq!(speaker.effective_max_audio_seconds(), None);
     }
 
     #[test]

@@ -39,6 +39,10 @@ test("Models screen lists the real registry", async ({ page }) => {
   await expect(page.getByTestId("model-maya2-native")).toBeVisible();
   const lines = await page.locator(".sheet-head").allInnerTexts();
   console.log("models:\n" + lines.map((l) => "  " + l.replace(/\s+/g, " ")).join("\n"));
+  // Measured numbers and pinned weights come from the server's listing.
+  const maya = page.getByTestId("model-maya2-native");
+  await expect(maya.getByTestId("weights")).toContainText("maya-research/maya2-native");
+  console.log(`maya2-native measured: ${await maya.getByTestId("measured-macos-arm64").innerText()}`);
   await shoot(page, "models");
 });
 
@@ -75,10 +79,26 @@ test("synthesize a Hindi sentence with maya2-native, streamed and played", async
   await expect(card.getByText("Done")).toBeVisible();
   const first = Number(await card.getAttribute("data-first-audio-ms"));
   const total = Number(await card.getAttribute("data-total-ms"));
-  console.log(`maya2-native · Ahana, Hindi: first audio ${Math.round(first)} ms, heard after ${Math.round(Number(await card.getAttribute("data-heard-ms")))} ms, total ${Math.round(total)} ms`);
+  const load = await card.getAttribute("data-load-ms");
+  console.log(
+    `maya2-native · Ahana, Hindi: loading ${load} ms, then first audio ${Math.round(first)} ms, heard after ${Math.round(Number(await card.getAttribute("data-heard-ms")))} ms, total ${Math.round(total)} ms`,
+  );
+  // The server reports loading: 0 when the model was in memory, never missing.
+  expect(load).not.toBeNull();
   console.log(`  metrics: ${(await card.locator(".metrics").innerText()).replace(/\s+/g, " ")}`);
   expect(first).toBeLessThan(total);
   await shoot(page, "playground-tts");
+});
+
+test("the delivery control for a model that takes instructions", async ({ page }) => {
+  await page.goto("/");
+  await page.getByRole("tab", { name: "Text to speech" }).click();
+  const panel = page.getByRole("tabpanel", { name: "Text to speech" });
+  // Shown, not sent: loading Indic Parler-TTS beside Maya 2 would not fit the machine's budget.
+  await expect(panel.getByLabel("Delivery")).toBeVisible();
+  await panel.getByLabel("Delivery").fill("A calm female voice, slow and clear, with very clear audio.");
+  await expect(panel.getByText(/Sent as instructions to indic-parler-tts only/)).toBeVisible();
+  await shoot(page, "playground-tts-delivery");
 });
 
 test("round trip: maya2-native speaks Hindi, whisper-tiny transcribes it", async ({ page }) => {

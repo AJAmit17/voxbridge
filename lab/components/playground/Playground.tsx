@@ -18,7 +18,7 @@ const TABS = [
 type TabId = (typeof TABS)[number]["id"];
 
 export function Playground() {
-  const { models, error, refresh } = useModels();
+  const { models, limits, error, refresh } = useModels();
   const [tab, setTab] = useState<TabId>("stt");
   const tabRefs = useRef<(HTMLButtonElement | null)[]>([]);
 
@@ -60,13 +60,13 @@ export function Playground() {
       </div>
       {/* Panels stay mounted, so switching tabs keeps what each holds. */}
       <div role="tabpanel" id="panel-stt" aria-labelledby="tab-stt" hidden={tab !== "stt"}>
-        <SpeechToText models={models} />
+        <SpeechToText models={models} limits={limits} />
       </div>
       <div role="tabpanel" id="panel-tts" aria-labelledby="tab-tts" hidden={tab !== "tts"}>
-        <TextToSpeech models={models} />
+        <TextToSpeech models={models} limits={limits} />
       </div>
       <div role="tabpanel" id="panel-round-trip" aria-labelledby="tab-round-trip" hidden={tab !== "round-trip"}>
-        <RoundTrip models={models} />
+        <RoundTrip models={models} limits={limits} />
       </div>
     </>
   );

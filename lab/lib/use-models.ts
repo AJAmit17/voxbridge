@@ -3,10 +3,12 @@
 import { useCallback, useEffect, useState } from "react";
 
 import { fetchModels } from "./client";
-import type { Model } from "./models";
+import { DEFAULT_LIMITS, type Model, type ServerLimits } from "./models";
 
 export interface ModelsState {
   models: Model[] | null;
+  /** What the server holds every request to, as its listing states. */
+  limits: ServerLimits;
   error: string | null;
   refresh: () => void;
 }
@@ -14,6 +16,7 @@ export interface ModelsState {
 /** The server's model listing, refreshed every `intervalMs` while the page is visible. */
 export function useModels(intervalMs = 5000): ModelsState {
   const [models, setModels] = useState<Model[] | null>(null);
+  const [limits, setLimits] = useState<ServerLimits>(DEFAULT_LIMITS);
   const [error, setError] = useState<string | null>(null);
   const [tick, setTick] = useState(0);
   const refresh = useCallback(() => setTick((t) => t + 1), []);
@@ -21,8 +24,9 @@ export function useModels(intervalMs = 5000): ModelsState {
   useEffect(() => {
     const controller = new AbortController();
     fetchModels(controller.signal)
-      .then((m) => {
-        setModels(m);
+      .then((listing) => {
+        setModels(listing.models);
+        setLimits(listing.limits);
         setError(null);
       })
       .catch((e: Error) => {
@@ -38,5 +42,5 @@ export function useModels(intervalMs = 5000): ModelsState {
     return () => clearInterval(timer);
   }, [intervalMs, refresh]);
 
-  return { models, error, refresh };
+  return { models, limits, error, refresh };
 }

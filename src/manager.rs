@@ -83,6 +83,16 @@ pub enum UseError {
 pub struct InUse {
     _turn: OwnedSemaphorePermit,
     _lease: Lease<Loaded>,
+    loading: Duration,
+}
+
+impl InUse {
+    /// How long the request waited for its model to be loaded: none when it was in memory
+    /// already, all of it when this request started it, the rest when another request had.
+    /// Waiting for a turn at a loaded model is not counted.
+    pub fn loading(&self) -> Duration {
+        self.loading
+    }
 }
 
 impl ModelManager {
@@ -215,10 +225,12 @@ impl ModelManager {
                 }
             }
         };
+        let asked = tokio::time::Instant::now();
         let lease = tokio::time::timeout_at(deadline, lease)
             .await
             .map_err(|_| UseError::Starting)?
             .map_err(UseError::Start)?;
+        let loading = asked.elapsed();
         let turn = tokio::time::timeout_at(deadline, turns.clone().acquire_owned())
             .await
             .map_err(|_| UseError::Busy)?
@@ -226,6 +238,7 @@ impl ModelManager {
         Ok(InUse {
             _turn: turn,
             _lease: lease,
+            loading,
         })
     }
 
@@ -375,6 +388,27 @@ mod tests {
         drop(models.text_to_speech("a").await.unwrap());
         assert_eq!(standins.pids("a").len(), 1);
         assert_eq!(standins.pids("b").len(), 1);
+        models.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn a_use_reports_how_long_it_waited_for_loading() {
+        let (standins, registry) = Standins::new("loading", &[("a", 10, &["--slow-start", "1"])]);
+        let models = manager(&standins, registry, 100);
+        let (_, cold) = models.text_to_speech("a").await.unwrap();
+        assert!(
+            cold.loading() >= Duration::from_secs(1),
+            "{:?}",
+            cold.loading()
+        );
+        drop(cold);
+        let (_, warm) = models.text_to_speech("a").await.unwrap();
+        assert!(
+            warm.loading() < Duration::from_millis(50),
+            "{:?}",
+            warm.loading()
+        );
+        drop(warm);
         models.shutdown().await;
     }
 

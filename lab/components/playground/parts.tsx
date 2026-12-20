@@ -3,6 +3,7 @@
 import { useEffect, useState } from "react";
 
 import { peaks } from "@/lib/audio";
+import { formatMs } from "@/lib/format";
 
 /** Re-renders every `ms` while `active`, for live clocks. */
 export function useNow(active: boolean, ms = 250): number {
@@ -90,4 +91,35 @@ export function Metric({ label, value, title }: { label: string; value: string; 
       <dd>{value}</dd>
     </div>
   );
+}
+
+/**
+ * `ms` less the time the server reported spending on loading the model, so a time measured from
+ * sending the request counts only the work once the model was ready.
+ */
+export function afterLoading(ms: number | null | undefined, loadMs: number | null | undefined): number | null {
+  if (ms === null || ms === undefined) return null;
+  return Math.max(0, ms - (loadMs ?? 0));
+}
+
+/** How long loading the model took, when this request loaded it. */
+export function LoadingMetric({ loadMs }: { loadMs: number | null | undefined }) {
+  if (!loadMs) return null;
+  return <Metric label="Loading model" value={formatMs(loadMs)} title="Time the server spent loading the model for this request, as it reported it" />;
+}
+
+/** What the times above include, when loading the model was part of the request. */
+export function TimingNote({ cold, loadMs }: { cold: boolean; loadMs: number | null | undefined }) {
+  if (loadMs) {
+    return (
+      <p className="footnote" data-testid="timing-note">
+        The model was loaded for this request, which took {formatMs(loadMs)}; the other times start once it was ready.
+      </p>
+    );
+  }
+  // A server that does not report loading: say what the times may include.
+  if (loadMs === null && cold) {
+    return <p className="footnote">The model was not in memory when this was sent, so these times include loading it.</p>;
+  }
+  return null;
 }

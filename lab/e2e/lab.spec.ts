@@ -29,6 +29,13 @@ test("the Models screen shows the listing, marks, and an unavailable model with 
   await expect(maya.getByText(/CC-BY-4\.0/)).toBeVisible();
   await expect(maya.getByText("Loaded now")).toHaveCount(0);
   await expect(page.getByTestId("model-whisper-tiny").getByText("Loaded now")).toBeVisible();
+
+  // Served by the listing, not read from files: pinned weights, measurements, needs, limits.
+  await expect(maya.getByTestId("weights")).toHaveText("maya-research/maya2-native at 87a83efdd6");
+  await expect(maya.getByTestId("measured-macos-arm64")).toHaveText("5,950 MB in memory · real-time factor 0.900 · 360 ms to first audio");
+  await expect(conformer.getByText("Must be named on every request")).toBeVisible();
+  await expect(conformer.getByText("30 s", { exact: true })).toBeVisible();
+  await expect(page.getByTestId("model-whisper-tiny").getByText("30 min (the server's cap)")).toBeVisible();
 });
 
 test("the Playground transcribes an uploaded file with two models side by side", async ({ page }) => {
@@ -45,7 +52,7 @@ test("the Playground transcribes an uploaded file with two models side by side",
   await expect(large.getByTestId("transcript-text")).toContainText("ask not what your country can do for you", { timeout: 15_000 });
   for (const card of [tiny, large]) {
     await expect(card.getByText("Real-time factor")).toBeVisible();
-    await expect(card.getByText("Took")).toBeVisible();
+    await expect(card.getByText("Took", { exact: true })).toBeVisible();
   }
   // Side by side: the two cards share a row.
   const [a, b] = [await tiny.boundingBox(), await large.boundingBox()];
@@ -68,6 +75,9 @@ test("a model that is still starting is retried and shown as loading, not as an 
   await expect(card.getByTestId("transcript-text")).toContainText("my fellow Americans", { timeout: 15_000 });
   await expect(card.getByTestId("starting")).toHaveCount(0);
   await expect(card.getByText("Waited to load")).toBeVisible();
+  // The request that found the start finishing reports its share of the loading apart.
+  await expect(card.getByText("Loading model")).toBeVisible();
+  await expect(card.getByTestId("timing-note")).toContainText("which took 700 ms");
 });
 
 test("recording from the microphone, then transcribing it", async ({ page }) => {
@@ -110,10 +120,48 @@ test("text to speech streams, plays, and reports time to first audio", async ({ 
   expect(total).toBeGreaterThan(800);
   expect(first).toBeLessThan(total / 3);
   await expect(card.getByText("1.2 s")).toBeVisible();
+  // The model was not loaded: loading is timed apart from the speech, as the server reported it.
+  await expect(card).toHaveAttribute("data-load-ms", "600");
+  await expect(card.getByText("Loading model")).toBeVisible();
+  await expect(card.getByTestId("timing-note")).toContainText("loaded for this request, which took 600 ms");
   await expect(card.getByRole("link", { name: "WAV" })).toBeVisible();
   await expect(card).toHaveAttribute("data-playing", "false", { timeout: 5_000 });
   await card.getByRole("button", { name: "Play" }).click();
   await expect(card).toHaveAttribute("data-playing", "true");
+});
+
+test("speech cut off by the server is shown as cut off, keeping what arrived", async ({ page }) => {
+  await page.goto("/");
+  await page.getByRole("tab", { name: "Text to speech" }).click();
+  await page.locator("#tts-text").fill("This sentence is [cut] off halfway.");
+  await page.locator("#tts-language").selectOption("en");
+  await page.getByRole("button", { name: /Synthesize/ }).click();
+  const card = page.getByTestId("speech-maya2-native-Ahana");
+  await expect(card.getByRole("alert")).toHaveText("The server ended the stream before the speech was finished; what arrived is kept.");
+  await expect(card.getByText("0.6 s")).toBeVisible();
+});
+
+test("a delivery description goes to the model that takes one, and only to it", async ({ page, request }) => {
+  await page.goto("/");
+  await page.getByRole("tab", { name: "Text to speech" }).click();
+  const panel = page.getByRole("tabpanel", { name: "Text to speech" });
+  await panel.getByRole("button", { name: "English" }).click();
+  await panel.locator("label.chip", { hasText: "Rohit" }).click();
+  const delivery = panel.getByLabel("Delivery");
+  await expect(panel.getByText(/Sent as instructions to indic-parler-tts only\. 0 of 1000 characters\./)).toBeVisible();
+  await delivery.fill("x".repeat(1001));
+  await expect(panel.getByText("The delivery description is 1001 characters; the limit is 1000.")).toBeVisible();
+  // Maya 2 takes no instructions, so it can still be sent; Indic Parler-TTS cannot.
+  await expect(panel.getByText("1 to synthesize, one after another.")).toBeVisible();
+
+  await delivery.fill("A calm voice, slow and clear, with very clear audio.");
+  await panel.getByRole("button", { name: /Synthesize/ }).click();
+  await expect(panel.getByTestId("speech-maya2-native-Ahana").getByText("Done")).toBeVisible();
+  await expect(panel.getByTestId("speech-indic-parler-tts-Rohit").getByText("Done")).toBeVisible();
+  // The fake refuses instructions sent to a model without the capability, so both being done
+  // shows Maya 2 got none; the last request, Indic Parler-TTS's, carried them.
+  const seen = await (await request.get(`${fake}/__requests`)).json();
+  expect(seen.lastInstructions).toBe("A calm voice, slow and clear, with very clear audio.");
 });
 
 test("the round trip speaks, transcribes, and lines the transcript up against the text", async ({ page }) => {

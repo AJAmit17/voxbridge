@@ -65,10 +65,17 @@ def parse(argv: list[str] | None) -> argparse.Namespace:
     p.add_argument("--cache", type=Path, default=REPO / "bench-runs" / "cache")
     p.add_argument("--data", type=Path, default=REPO / "bench-runs" / "datasets")
     p.add_argument("--label", help="a line printed at the top of the report")
-    return p.parse_args(argv)
+    args = p.parse_args(argv)
+    # The server starts from the repository, not from here: paths must not be relative.
+    for name in ("binary", "models_dir", "out", "cache", "data"):
+        if getattr(args, name) is not None:
+            setattr(args, name, getattr(args, name).resolve())
+    return args
 
 
 def manifests(models_dir: Path) -> dict[str, dict]:
+    """The manifests on disk: which experimental models to opt in when starting a server,
+    and revisions for a server too old to list them. None when attached elsewhere."""
     found = {}
     for path in sorted(models_dir.glob("*.toml")):
         m = tomllib.loads(path.read_text())

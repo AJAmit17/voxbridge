@@ -1,7 +1,8 @@
 "use client";
 
-import { formatRtf } from "@/lib/format";
-import { languageName, nativeLanguageName, TASK_NAMES, type Model } from "@/lib/models";
+import { formatSeconds, takesLongAudio } from "@/lib/constraints";
+import { formatMs, formatRtf } from "@/lib/format";
+import { languageName, nativeLanguageName, TASK_NAMES, type Model, type ServerLimits } from "@/lib/models";
 import { useModels } from "@/lib/use-models";
 
 import { Refresh } from "./icons";
@@ -42,7 +43,30 @@ function Languages({ codes }: { codes: string[] }) {
   );
 }
 
-function Sheet({ model, allCapabilities }: { model: Model; allCapabilities: string[] }) {
+/** One backend's measured numbers, in words: footprint, speed, time to first audio. */
+export function measuredText(m: NonNullable<Model["backends"][number]["measured"]>): string {
+  return (
+    [
+      m.footprint_mb !== undefined && `${m.footprint_mb.toLocaleString("en")} MB in memory`,
+      m.real_time_factor !== undefined && `real-time factor ${formatRtf(m.real_time_factor)}`,
+      m.time_to_first_audio_ms !== undefined && `${formatMs(m.time_to_first_audio_ms)} to first audio`,
+    ]
+      .filter(Boolean)
+      .join(" · ") || "nothing measured yet"
+  );
+}
+
+function longestAudio(model: Model, limits: ServerLimits): string {
+  const max = model.max_audio_seconds;
+  if (!model.tasks.includes("stt") || max === null) return "—";
+  const cap = `${formatSeconds(limits.max_audio_seconds)} (the server's cap)`;
+  if (takesLongAudio(model) && max < limits.max_audio_seconds) {
+    return `${cap}, cut by the server into pieces of up to ${formatSeconds(max)}`;
+  }
+  return max >= limits.max_audio_seconds ? cap : formatSeconds(max);
+}
+
+function Sheet({ model, allCapabilities, limits }: { model: Model; allCapabilities: string[]; limits: ServerLimits }) {
   const measured = model.backends.filter((b) => b.measured);
   const absent = allCapabilities.filter((c) => !(c in model.capabilities));
   return (
@@ -86,6 +110,20 @@ function Sheet({ model, allCapabilities }: { model: Model; allCapabilities: stri
                 </dd>
               </>
             )}
+            {model.repository && (
+              <>
+                <dt>Weights</dt>
+                <dd data-testid="weights">
+                  <span className="mono">{model.repository}</span>
+                  {model.revision && (
+                    <>
+                      {" "}
+                      at <span className="mono" title={model.revision}>{model.revision.slice(0, 10)}</span>
+                    </>
+                  )}
+                </dd>
+              </>
+            )}
             <dt>Licence</dt>
             <dd>
               Code {model.license.code ?? "not stated"} · Weights {model.license.weights ?? "not stated"}
@@ -106,17 +144,17 @@ function Sheet({ model, allCapabilities }: { model: Model; allCapabilities: stri
                     </div>
                   ))}
             </dd>
-            <dt>Longest audio</dt>
-            <dd>{model.tasks.includes("stt") ? (model.max_audio_seconds ? `${model.max_audio_seconds} s` : "30 min (the server's cap)") : "—"}</dd>
+            {model.tasks.includes("stt") && (
+              <>
+                <dt>Longest audio</dt>
+                <dd>{longestAudio(model, limits)}</dd>
+                <dt>Language</dt>
+                <dd>{model.requires_language ? "Must be named on every request" : "Detected when not named"}</dd>
+              </>
+            )}
             {measured.map((b) => (
-              <FragmentRow key={`m-${b.platform}`} label={`Measured (${b.platform})`}>
-                {[
-                  b.measured?.footprint_mb !== undefined && `${b.measured.footprint_mb.toLocaleString("en")} MB footprint`,
-                  b.measured?.real_time_factor !== undefined && `real-time factor ${formatRtf(b.measured.real_time_factor)}`,
-                  b.measured?.time_to_first_audio_ms !== undefined && `${b.measured.time_to_first_audio_ms} ms to first audio`,
-                ]
-                  .filter(Boolean)
-                  .join(", ") || "—"}
+              <FragmentRow key={`m-${b.platform}`} label={`Measured on ${b.platform}`}>
+                <span data-testid={`measured-${b.platform}`}>{measuredText(b.measured!)}</span>
               </FragmentRow>
             ))}
           </dl>
@@ -170,7 +208,7 @@ function FragmentRow({ label, children }: { label: string; children: React.React
 }
 
 export function Models() {
-  const { models, error, refresh } = useModels();
+  const { models, limits, error, refresh } = useModels();
   if (!models) {
     return error ? <ServerProblem message={error} onRetry={refresh} /> : <p className="footnote">Reading the model list…</p>;
   }
@@ -252,7 +290,7 @@ export function Models() {
 
       <div className="catalogue">
         {models.map((m) => (
-          <Sheet key={m.id} model={m} allCapabilities={capabilities} />
+          <Sheet key={m.id} model={m} allCapabilities={capabilities} limits={limits} />
         ))}
       </div>
     </>

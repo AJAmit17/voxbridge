@@ -13,7 +13,15 @@ import { voxbridgeUrl } from "@/lib/upstream";
 export const dynamic = "force-dynamic";
 
 const REQUEST_HEADERS = ["content-type", "accept", "content-length"];
-const RESPONSE_HEADERS = ["content-type", "retry-after", "content-disposition"];
+// The voxbridge- ones: how long the model took to load, and what raw `pcm` speech is.
+const RESPONSE_HEADERS = [
+  "content-type",
+  "retry-after",
+  "content-disposition",
+  "voxbridge-load-ms",
+  "voxbridge-sample-rate",
+  "voxbridge-channels",
+];
 
 function error(status: number, message: string, code: string): Response {
   return Response.json({ error: { message, type: "lab_proxy_error", param: null, code } }, { status });

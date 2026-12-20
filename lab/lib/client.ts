@@ -1,8 +1,9 @@
 // The browser's side of the VoxBridge API, reached through the Lab's proxy at /api/vb.
 
 import { Pcm16Decoder, SPEECH_SAMPLE_RATE } from "./audio";
-import { parseModelList, type Model } from "./models";
+import { parseModelList, parseServerLimits, type Model, type ServerLimits } from "./models";
 import { errorMessage, sendWithStartRetry, type Waiting } from "./retry";
+import { SpeechEvents } from "./speech-events";
 
 export const API = "/api/vb";
 
@@ -16,10 +17,20 @@ export class ApiFailure extends Error {
   }
 }
 
-export async function fetchModels(signal?: AbortSignal): Promise<Model[]> {
+export async function fetchModels(signal?: AbortSignal): Promise<{ models: Model[]; limits: ServerLimits }> {
   const response = await fetch(`${API}/v1/audio/models`, { signal, cache: "no-store" });
   if (!response.ok) throw new ApiFailure(await errorMessage(response), response.status);
-  return parseModelList(await response.json());
+  const listing: unknown = await response.json();
+  return { models: parseModelList(listing), limits: parseServerLimits(listing) };
+}
+
+/**
+ * Milliseconds the request waited for its model to load, as the server reports it in
+ * `voxbridge-load-ms`: 0 when the model was in memory. Null from a server that does not say.
+ */
+export function loadMs(response: Response): number | null {
+  const value = response.headers.get("voxbridge-load-ms");
+  return value !== null && /^\d+$/.test(value.trim()) ? Number(value) : null;
 }
 
 export interface Transcript {
@@ -28,8 +39,10 @@ export interface Transcript {
   language: string | null;
   /** Audio length as the server decoded it. */
   durationS: number | null;
-  /** From sending the request that succeeded to its full answer. */
+  /** From sending the request that succeeded to its full answer, loading included. */
   elapsedMs: number;
+  /** Of that, how long the server spent loading the model (null: the server did not say). */
+  loadMs: number | null;
   /** Seconds spent waiting for the model to start before that. */
   waitedS: number;
 }
@@ -73,6 +86,7 @@ export async function transcribe(
     language: typeof body.language === "string" ? body.language : null,
     durationS: typeof body.duration === "number" ? body.duration : null,
     elapsedMs: performance.now() - started,
+    loadMs: loadMs(response),
     waitedS: Math.round(waitedS),
   };
 }
@@ -80,8 +94,10 @@ export async function transcribe(
 export interface Speech {
   samples: Float32Array[];
   sampleRate: number;
-  /** From sending the request that succeeded to its first audio bytes. */
+  /** From sending the request that succeeded to its first audio bytes, loading included. */
   firstAudioMs: number | null;
+  /** Of that, how long the server spent loading the model (null: the server did not say). */
+  loadMs: number | null;
   /** From sending it to the end of the stream. */
   totalMs: number;
   waitedS: number;
@@ -92,11 +108,16 @@ export interface Speech {
 /**
  * Speaks `input`, handing each piece of audio to `onAudio` as it arrives. Asks for `pcm` (24 kHz
  * 16-bit mono): it needs no ffmpeg on the server and no decoder in the browser, so the first
- * bytes can play the moment they land.
+ * bytes can play the moment they land. Asks for it as server-sent events, whose closing
+ * `speech.audio.done` is the one sure sign that the synthesis finished.
  */
 export async function synthesize(
-  args: { model: string; voice: string; language: string | null; input: string },
-  hooks: Hooks & { onAudio?: (samples: Float32Array, atMs: number) => void } = {},
+  args: { model: string; voice: string; language: string | null; input: string; instructions?: string | null },
+  hooks: Hooks & {
+    onAudio?: (samples: Float32Array, atMs: number) => void;
+    /** The server answered: the model is loaded and generating. */
+    onAnswer?: (loadMs: number | null) => void;
+  } = {},
 ): Promise<Speech> {
   let started = 0;
   let waitedS = 0;
@@ -105,7 +126,9 @@ export async function synthesize(
     voice: args.voice,
     input: args.input,
     response_format: "pcm",
+    stream_format: "sse",
     ...(args.language ? { language: args.language } : {}),
+    ...(args.instructions?.trim() ? { instructions: args.instructions } : {}),
   });
   const response = await sendWithStartRetry(
     () => {
@@ -127,33 +150,40 @@ export async function synthesize(
     },
   );
   if (!response.ok || !response.body) throw new ApiFailure(await errorMessage(response), response.status);
+  const load = loadMs(response);
+  hooks.onAnswer?.(load);
 
+  const events = new SpeechEvents();
   const decoder = new Pcm16Decoder();
   const samples: Float32Array[] = [];
   let firstAudioMs: number | null = null;
-  let cutOff: string | null = null;
+  let finished = false;
   const reader = response.body.getReader();
   try {
     for (;;) {
       const { done, value } = await reader.read();
       if (done) break;
-      const chunk = decoder.push(value);
-      if (chunk.length === 0) continue;
-      const at = performance.now() - started;
-      firstAudioMs ??= at;
-      samples.push(chunk);
-      hooks.onAudio?.(chunk, at);
+      const batch = events.push(value);
+      finished ||= batch.done;
+      for (const audio of batch.audio) {
+        const chunk = decoder.push(audio);
+        if (chunk.length === 0) continue;
+        const at = performance.now() - started;
+        firstAudioMs ??= at;
+        samples.push(chunk);
+        hooks.onAudio?.(chunk, at);
+      }
     }
   } catch (e) {
     if (hooks.signal?.aborted) throw e;
-    cutOff = "The server ended the stream before the speech was finished; what arrived is kept.";
   }
   return {
     samples,
     sampleRate: SPEECH_SAMPLE_RATE,
     firstAudioMs,
+    loadMs: load,
     totalMs: performance.now() - started,
     waitedS: Math.round(waitedS),
-    cutOff,
+    cutOff: finished ? null : "The server ended the stream before the speech was finished; what arrived is kept.",
   };
 }

@@ -1,16 +1,8 @@
-// What the server would refuse, checked before sending, from the model listing alone. Each
-// check mirrors one in the server's gateway so the Lab says why up front instead of after a round trip.
+// What the server would refuse, checked before sending, from the model listing alone: each model's
+// own facts and the limits the server states for every request. Each check mirrors one in the
+// server's gateway so the Lab says why up front instead of after a round trip.
 
-import { languageName, type Model } from "./models";
-
-/** Uploads over this are refused with 413. */
-export const MAX_UPLOAD_BYTES = 25 * 1024 * 1024;
-/** Audio shorter than this is refused. */
-export const MIN_AUDIO_SECONDS = 0.1;
-/** Audio longer than this is refused by every model. */
-export const MAX_AUDIO_SECONDS = 30 * 60;
-/** Speech input longer than this many characters is refused. */
-export const MAX_SPEECH_CHARS = 4096;
+import { DEFAULT_LIMITS, languageName, type Model, type ServerLimits } from "./models";
 
 export interface Clip {
   /** Seconds, or null when the browser could not decode the file to measure it. */
@@ -33,36 +25,67 @@ function languageLabel(code: string): string {
   return name === code ? code : `${name} (${code})`;
 }
 
+function mebibytes(bytes: number): string {
+  const mib = bytes / 1048576;
+  return `${Number.isInteger(mib) ? mib : mib.toFixed(1)} MiB`;
+}
+
 /**
  * Reasons `model` would refuse to transcribe `clip` in `language` (null: detect it). Empty
  * means the request can go.
  */
-export function transcriptionProblems(model: Model, language: string | null, clip: Clip | null): string[] {
+export function transcriptionProblems(
+  model: Model,
+  language: string | null,
+  clip: Clip | null,
+  limits: ServerLimits = DEFAULT_LIMITS,
+): string[] {
   const problems = availability(model);
   if (problems.length) return problems;
   if (!model.tasks.includes("stt")) problems.push("Does not transcribe speech.");
   if (language && !model.languages.includes(language)) {
     problems.push(`Does not list ${languageLabel(language)}.`);
   }
-  if (!language && model.capabilities.language_detection === undefined) {
+  if (!language && model.requires_language) {
     problems.push("Needs a language: it does not detect one.");
   }
   if (clip) {
-    if (clip.sizeBytes > MAX_UPLOAD_BYTES) {
-      problems.push(`The file is ${(clip.sizeBytes / 1048576).toFixed(1)} MiB; uploads are capped at 25 MiB.`);
+    if (clip.sizeBytes > limits.max_upload_bytes) {
+      problems.push(`The file is ${mebibytes(clip.sizeBytes)}; uploads are capped at ${mebibytes(limits.max_upload_bytes)}.`);
     }
     const d = clip.durationS;
     if (d !== null) {
-      if (d < MIN_AUDIO_SECONDS) problems.push("The clip is shorter than 0.1 seconds.");
-      const max = Math.min(model.max_audio_seconds ?? MAX_AUDIO_SECONDS, MAX_AUDIO_SECONDS);
+      if (d < limits.min_audio_seconds) problems.push(`The clip is shorter than ${limits.min_audio_seconds} seconds.`);
+      const max = longestUpload(model, limits);
       if (d > max) problems.push(`Takes at most ${formatSeconds(max)}; this clip is ${formatSeconds(d)}.`);
     }
   }
   return problems;
 }
 
-/** Reasons `model` would refuse to speak `text` with `voice` in `language`. */
-export function speechProblems(model: Model, voice: string, language: string | null, text: string): string[] {
+/** Whether the server cuts audio longer than `model` takes at once, and transcribes the pieces. */
+export function takesLongAudio(model: Model): boolean {
+  return "long_audio" in model.capabilities;
+}
+
+/**
+ * The longest clip `model` is sent: its own `max_audio_seconds` (the longest it takes at once),
+ * unless the server cuts longer audio for it, and never more than the server's cap.
+ */
+export function longestUpload(model: Model, limits: ServerLimits = DEFAULT_LIMITS): number {
+  const own = takesLongAudio(model) ? null : model.max_audio_seconds;
+  return Math.min(own ?? limits.max_audio_seconds, limits.max_audio_seconds);
+}
+
+/** Reasons `model` would refuse to speak `text` with `voice` in `language`, delivered as `instructions`. */
+export function speechProblems(
+  model: Model,
+  voice: string,
+  language: string | null,
+  text: string,
+  limits: ServerLimits = DEFAULT_LIMITS,
+  instructions = "",
+): string[] {
   const problems = availability(model);
   if (problems.length) return problems;
   if (!model.tasks.includes("tts")) problems.push("Does not synthesize speech.");
@@ -72,14 +95,28 @@ export function speechProblems(model: Model, voice: string, language: string | n
   if (language && !model.languages.includes(language)) {
     problems.push(`Does not list ${languageLabel(language)}.`);
   }
-  return [...problems, ...textProblems(text)];
+  // Blank instructions are none; a model without the capability is simply not sent them.
+  if (takesInstructions(model)) problems.push(...instructionProblems(instructions, limits));
+  return [...problems, ...textProblems(text, limits)];
+}
+
+/** Whether `model` is steered by a free-text description of the delivery. */
+export function takesInstructions(model: Model): boolean {
+  return model.capabilities.instructions !== undefined;
+}
+
+export function instructionProblems(instructions: string, limits: ServerLimits = DEFAULT_LIMITS): string[] {
+  const chars = [...instructions].length;
+  const max = limits.max_instructions_chars;
+  return chars > max ? [`The delivery description is ${chars} characters; the limit is ${max}.`] : [];
 }
 
 /** Problems with the text itself, the same for every model. */
-export function textProblems(text: string): string[] {
+export function textProblems(text: string, limits: ServerLimits = DEFAULT_LIMITS): string[] {
   if (text.trim() === "") return ["Type something to say."];
   const chars = [...text].length;
-  if (chars > MAX_SPEECH_CHARS) return [`The text is ${chars} characters; the limit is ${MAX_SPEECH_CHARS}.`];
+  const max = limits.max_speech_input_chars;
+  if (chars > max) return [`The text is ${chars} characters; the limit is ${max}.`];
   return [];
 }
 
