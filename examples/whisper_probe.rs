@@ -1,4 +1,4 @@
-//! Transcribe a 16 kHz mono WAV file with Whisper and report speed.
+//! Transcribe an audio file with Whisper and report speed.
 //!
 //!     hf download ggerganov/whisper.cpp ggml-large-v3-turbo.bin    # prints the model path
 //!     cargo run --release --features metal --example whisper_probe -- <model.bin> speech.wav ta
@@ -7,6 +7,7 @@ mod common;
 
 use std::time::Instant;
 
+use voxbridge::stt::SpeechToText;
 use voxbridge::whisper::Whisper;
 
 fn main() {
@@ -14,9 +15,9 @@ fn main() {
     let (model, wav, language) = match args.as_slice() {
         [_, model, wav] => (model, wav, None),
         [_, model, wav, language] => (model, wav, Some(language.as_str())),
-        _ => panic!("usage: whisper_probe <ggml-model.bin> <16k-mono.wav> [language]"),
+        _ => panic!("usage: whisper_probe <ggml-model.bin> <audio-file> [language]"),
     };
-    let samples = common::read_wav_16k_mono(wav);
+    let samples = common::read_audio(wav);
     let audio_s = samples.len() as f64 / f64::from(voxbridge::INPUT_SAMPLE_RATE);
 
     let started = Instant::now();
@@ -24,7 +25,10 @@ fn main() {
     let load_s = started.elapsed().as_secs_f64();
 
     let started = Instant::now();
-    let text = whisper.transcribe(&samples, language).expect("transcribe");
+    let text = whisper
+        .transcribe(&samples, language)
+        .expect("transcribe")
+        .text;
     let transcribe_s = started.elapsed().as_secs_f64();
 
     println!("{text}");

@@ -4,6 +4,8 @@ use whisper_rs::{
     FullParams, SamplingStrategy, WhisperContext, WhisperContextParameters, WhisperError,
 };
 
+use crate::stt::{Segment, SpeechToText, Transcript};
+
 pub struct Whisper {
     context: WhisperContext,
 }
@@ -14,14 +16,10 @@ impl Whisper {
         let context = WhisperContext::new_with_params(model, WhisperContextParameters::default())?;
         Ok(Self { context })
     }
+}
 
-    /// Transcribe 16 kHz mono audio. `language` is an ISO 639-1 code such as `"ta"`;
-    /// `None` lets the model detect it.
-    pub fn transcribe(
-        &self,
-        samples: &[f32],
-        language: Option<&str>,
-    ) -> Result<String, WhisperError> {
+impl SpeechToText for Whisper {
+    fn transcribe(&self, samples: &[f32], language: Option<&str>) -> anyhow::Result<Transcript> {
         let mut params = FullParams::new(SamplingStrategy::Greedy { best_of: 1 });
         params.set_language(Some(language.unwrap_or("auto")));
         params.set_print_special(false);
@@ -29,13 +27,26 @@ impl Whisper {
         params.set_print_realtime(false);
         params.set_print_timestamps(false);
 
+        // One state per call, so concurrent requests share the loaded weights.
         let mut state = self.context.create_state()?;
         state.full(params, samples)?;
-        Ok(state
-            .as_iter()
-            .map(|segment| segment.to_string())
-            .collect::<String>()
-            .trim()
-            .to_owned())
+
+        let mut text = String::new();
+        let mut segments = Vec::new();
+        for segment in state.as_iter() {
+            let piece = segment.to_str_lossy()?;
+            text.push_str(&piece);
+            // whisper.cpp reports times in centiseconds.
+            segments.push(Segment {
+                start: segment.start_timestamp() as f64 / 100.0,
+                end: segment.end_timestamp() as f64 / 100.0,
+                text: piece.trim().to_owned(),
+            });
+        }
+        Ok(Transcript {
+            text: text.trim().to_owned(),
+            language: whisper_rs::get_lang_str(state.full_lang_id_from_state()).map(str::to_owned),
+            segments,
+        })
     }
 }

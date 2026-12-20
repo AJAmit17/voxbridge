@@ -7,8 +7,17 @@ license = "Apache-2.0"
 repository = "https://github.com/AJAmit17/voxbridge"
 
 [dependencies]
+anyhow = "1.0.105"
+axum = { version = "0.8.9", features = ["multipart"] }
+clap = { version = "4.6.10", features = ["derive"] }
+hf-hub = "1.0.0"
+hound = "3.5.1"
 
 ort = "=2.0.0-rc.15"
+serde = { version = "1.0.230", features = ["derive"] }
+serde_json = "1.0.157"
+tokio = { version = "1.54.2", features = ["rt-multi-thread", "macros", "net", "sync"] }
+toml = "1.2.3"
 whisper-rs = "0.16.0"
 
 [features]
@@ -16,6 +25,3 @@ whisper-rs = "0.16.0"
 metal = ["whisper-rs/metal"]
 coreml = ["ort/coreml"]
 cuda = ["whisper-rs/cuda", "ort/cuda"]
-
-[dev-dependencies]
-hound = "3.5.1"

@@ -1,4 +1,4 @@
-//! Print where Silero VAD hears speech in a 16 kHz mono WAV file, and how fast it ran.
+//! Print where Silero VAD hears speech in an audio file, and how fast it ran.
 //!
 //! The model is 2 MB and is not kept in the repository:
 //!
@@ -18,9 +18,9 @@ const THRESHOLD: f32 = 0.5;
 fn main() {
     let args: Vec<String> = std::env::args().collect();
     let [_, model, wav] = args.as_slice() else {
-        panic!("usage: vad_probe <silero_vad.onnx> <16k-mono.wav>");
+        panic!("usage: vad_probe <silero_vad.onnx> <audio-file>");
     };
-    let samples = common::read_wav_16k_mono(wav);
+    let samples = common::read_audio(wav);
     let environment = ort::init().build().expect("start ONNX Runtime");
     let mut vad = Silero::new(&environment, model).expect("load model");
 
