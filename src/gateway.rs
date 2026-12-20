@@ -9,7 +9,8 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, anyhow, bail};
 use axum::body::{Body, BodyDataStream, Bytes, HttpBody};
 use axum::extract::multipart::MultipartError;
-use axum::extract::rejection::JsonRejection;
+use axum::extract::multipart::MultipartRejection;
+use axum::extract::rejection::{JsonRejection, QueryRejection};
 use axum::extract::{DefaultBodyLimit, Multipart, Path, Query, Request, State};
 use axum::http::uri::Authority;
 use axum::http::{HeaderMap, StatusCode, header};
@@ -30,6 +31,7 @@ use crate::realtime;
 use crate::registry::{Manifest, Task};
 use crate::segment;
 use crate::supervisor::StartError;
+use crate::vad::{Detector, FRAME};
 use crate::voices::{self, Refusal, Voices};
 
 /// OpenAI's own upload limit for transcription.
@@ -87,7 +89,39 @@ const CONSENT_SECONDS: (f64, f64) = (1.0, 60.0);
 /// Quieter than this throughout (-60 dBFS RMS) is no recording of anyone.
 const SILENCE_RMS: f32 = 0.001;
 
+/// Speech the voice activity detector must find in a consent recording and in a voice sample, in
+/// seconds: a consent statement is several seconds of speech, and OpenAI asks a sample for five.
+/// A tone, noise or silence holds none.
+const CONSENT_SPEECH_SECONDS: f64 = 1.0;
+const SAMPLE_SPEECH_SECONDS: f64 = 2.0;
+
+/// A 32 ms frame is speech at this probability or above: live sessions' default threshold.
+const SPEECH_PROBABILITY: f32 = 0.5;
+
+/// Makes a fresh voice activity detector: Silero, as live sessions load it, in the server; a
+/// stand-in in tests.
+pub type Detectors = Arc<
+    dyn Fn() -> futures_util::future::BoxFuture<'static, anyhow::Result<Box<dyn Detector>>>
+        + Send
+        + Sync,
+>;
+
 pub fn router(models: Arc<ModelManager>, voices: Arc<Voices>, access: Access) -> Router {
+    let engines = models.clone();
+    let detectors: Detectors = Arc::new(move || {
+        let engines = engines.clone();
+        Box::pin(async move { realtime::Engines::detector(&*engines).await })
+    });
+    router_with(models, voices, detectors, access)
+}
+
+/// As [`router`], with the voice activity detector given.
+fn router_with(
+    models: Arc<ModelManager>,
+    voices: Arc<Voices>,
+    detectors: Detectors,
+    access: Access,
+) -> Router {
     let recordings = DefaultBodyLimit::max(MAX_RECORDING_BYTES + 64 * 1024);
     let api = Router::new()
         .route("/health", get(|| async { Json(json!({"status": "ok"})) }))
@@ -111,7 +145,17 @@ pub fn router(models: Arc<ModelManager>, voices: Arc<Voices>, access: Access) ->
             post(speak).layer(DefaultBodyLimit::max(MAX_SPEECH_BODY_BYTES)),
         )
         .layer(DefaultBodyLimit::max(MAX_UPLOAD_BYTES))
+        .method_not_allowed_fallback(|| async {
+            ApiError {
+                status: StatusCode::METHOD_NOT_ALLOWED,
+                message: "this path does not take that method".to_owned(),
+                param: None,
+                code: None,
+                retry_after: false,
+            }
+        })
         .layer(Extension(voices))
+        .layer(Extension(detectors))
         .with_state(models.clone())
         .merge(realtime::router(models, realtime::Limits::default()));
     guard(api, access)
@@ -336,8 +380,9 @@ struct VoicesQuery {
 async fn list_voices(
     State(models): State<Arc<ModelManager>>,
     Extension(voices): Extension<Arc<Voices>>,
-    Query(query): Query<VoicesQuery>,
+    query: Result<Query<VoicesQuery>, QueryRejection>,
 ) -> Result<Json<Value>, ApiError> {
+    let Query(query) = query?;
     let clones = match &query.model {
         Some(id) => clones(find_model(&models, id)?),
         None => true,
@@ -407,19 +452,31 @@ async fn recording(
             retry_after: false,
         });
     }
+    let (shortest, longest) = seconds;
     let cancel = CancelOnDrop(Arc::new(AtomicBool::new(false)));
     let flag = cancel.0.clone();
-    let samples =
-        tokio::task::spawn_blocking(move || audio::decode_at(&bytes, voices::SAMPLE_RATE, &flag))
-            .await
-            .map_err(ApiError::internal)?
-            .map_err(|e| ApiError {
-                param: Some(field),
-                ..ApiError::from(e)
-            })?;
+    // Decoding stops a second past the longest allowed, not at the 30 minutes a transcription
+    // may run to: a small, low-bitrate file must not unpack into hundreds of megabytes.
+    let most = longest as usize + 1;
+    let decoded = tokio::task::spawn_blocking(move || {
+        audio::decode_at(&bytes, voices::SAMPLE_RATE, most, &flag)
+    })
+    .await
+    .map_err(ApiError::internal)?;
     drop(cancel);
+    let samples = match decoded {
+        Err(AudioError::TooLong(_)) => {
+            return Err(ApiError::invalid(
+                field,
+                format!("`{field}` is longer than {longest} seconds"),
+            ));
+        }
+        decoded => decoded.map_err(|e| ApiError {
+            param: Some(field),
+            ..ApiError::from(e)
+        })?,
+    };
     let duration = samples.len() as f64 / f64::from(voices::SAMPLE_RATE);
-    let (shortest, longest) = seconds;
     if !(shortest..=longest).contains(&duration) {
         return Err(ApiError::invalid(
             field,
@@ -429,6 +486,51 @@ async fn recording(
     let rms = (samples.iter().map(|s| s * s).sum::<f32>() / samples.len() as f32).sqrt();
     if rms < SILENCE_RMS {
         return Err(ApiError::invalid(field, format!("`{field}` is silent")));
+    }
+    Ok(samples)
+}
+
+/// `samples`, if the voice activity detector finds at least `least` seconds of speech in them.
+/// This is all VoxBridge checks of a recording's content: not what is said, nor who says it.
+async fn speech(
+    detectors: &Detectors,
+    samples: Vec<f32>,
+    field: &'static str,
+    least: f64,
+) -> Result<Vec<f32>, ApiError> {
+    let mut detector = detectors().await.map_err(|e| ApiError {
+        status: StatusCode::SERVICE_UNAVAILABLE,
+        message: format!(
+            "consents and voices are refused here: confirming that `{field}` holds speech needs \
+             a voice activity detector, and none could be loaded: {e:#}"
+        ),
+        param: None,
+        code: None,
+        retry_after: false,
+    })?;
+    let (samples, frames) = blocking(move || {
+        let mut resampled = Vec::with_capacity(samples.len() * 2 / 3 + 1);
+        let mut resampler = realtime::Resampler::new();
+        resampler.push(&samples, &mut resampled);
+        let mut frames = 0;
+        for frame in resampled.as_chunks::<FRAME>().0 {
+            let probability = detector
+                .speech_probability(frame)
+                .map_err(ApiError::internal)?;
+            frames += usize::from(probability >= SPEECH_PROBABILITY);
+        }
+        Ok((samples, frames))
+    })
+    .await?;
+    let found = (frames * FRAME) as f64 / f64::from(crate::INPUT_SAMPLE_RATE);
+    if found < least {
+        return Err(ApiError::invalid(
+            field,
+            format!(
+                "`{field}` holds {found:.1} seconds of speech; it needs at least {least}: a \
+                 recording of the speaker talking"
+            ),
+        ));
     }
     Ok(samples)
 }
@@ -460,12 +562,14 @@ fn full(kind: &str) -> ApiError {
 }
 
 /// `POST /v1/audio/voice_consents`, multipart: `name`, `language` (BCP 47) and `recording`, the
-/// speaker reading a consent statement. VoxBridge keeps the recording as evidence; it does not
-/// check what it says.
+/// speaker reading a consent statement. VoxBridge keeps the recording as evidence and checks only
+/// that it holds speech: not what it says, nor whose voice it is.
 async fn create_consent(
     Extension(voices): Extension<Arc<Voices>>,
-    mut multipart: Multipart,
+    Extension(detectors): Extension<Detectors>,
+    multipart: Result<Multipart, MultipartRejection>,
 ) -> Result<Json<Value>, ApiError> {
+    let mut multipart = multipart?;
     let (mut name, mut language, mut file) = (None, None, None);
     while let Some(field) = multipart.next_field().await? {
         match field.name().unwrap_or_default() {
@@ -490,6 +594,7 @@ async fn create_consent(
         ));
     }
     let samples = recording(file, "recording", CONSENT_SECONDS).await?;
+    let samples = speech(&detectors, samples, "recording", CONSENT_SPEECH_SECONDS).await?;
     let consent = blocking(move || {
         voices
             .create_consent(&name, &language, &samples)
@@ -512,18 +617,18 @@ struct ListQuery {
 /// `GET /v1/audio/voice_consents`: OpenAI's cursor page, oldest first.
 async fn list_consents(
     Extension(voices): Extension<Arc<Voices>>,
-    Query(query): Query<ListQuery>,
+    query: Result<Query<ListQuery>, QueryRejection>,
 ) -> Result<Json<Value>, ApiError> {
+    let Query(query) = query?;
     let limit = query.limit.unwrap_or(20);
     if !(1..=100).contains(&limit) {
         return Err(ApiError::invalid("limit", "`limit` must be 1 to 100"));
     }
     let all = blocking(move || Ok(voices.consents()?)).await?;
+    // Ids sort in creation order, so a cursor whose consent has since been deleted still places
+    // the page.
     let start = match &query.after {
-        Some(after) => all
-            .iter()
-            .position(|c| c.id == *after)
-            .map_or(all.len(), |i| i + 1),
+        Some(after) => all.partition_point(|c| c.id <= *after),
         None => 0,
     };
     let page = &all[start..(start + limit).min(all.len())];
@@ -591,7 +696,8 @@ async fn rename_consent(
 }
 
 /// `DELETE /v1/audio/voice_consents/{id}`: the consent, its recording, and every voice made
-/// under it, with their samples.
+/// under it, with their samples. This is how consent is revoked. Its audit lines are written if
+/// they can be; a deletion never fails for want of them.
 async fn delete_consent(
     Extension(voices): Extension<Arc<Voices>>,
     Path(id): Path<String>,
@@ -612,8 +718,10 @@ async fn delete_consent(
 /// let a model follow the sample more closely; one needs the other.
 async fn create_voice(
     Extension(voices): Extension<Arc<Voices>>,
-    mut multipart: Multipart,
+    Extension(detectors): Extension<Detectors>,
+    multipart: Result<Multipart, MultipartRejection>,
 ) -> Result<Json<Value>, ApiError> {
+    let mut multipart = multipart?;
     let (mut name, mut consent, mut file) = (None, None, None);
     let (mut transcript, mut language) = (None, None);
     while let Some(field) = multipart.next_field().await? {
@@ -675,6 +783,7 @@ async fn create_voice(
         }
     };
     let samples = recording(file, "audio_sample", SAMPLE_SECONDS).await?;
+    let samples = speech(&detectors, samples, "audio_sample", SAMPLE_SPEECH_SECONDS).await?;
     let voice = blocking(move || {
         let transcript = transcript.as_ref().map(|(t, l)| (t.as_str(), l.as_str()));
         voices
@@ -692,7 +801,7 @@ async fn create_voice(
 }
 
 /// `DELETE /v1/audio/voices/{id}`: the voice and its sample. Its consent stays, as OpenAI's
-/// does; deleting the consent deletes its voices too.
+/// does, and can still authorise new voices; deleting the consent deletes its voices too.
 async fn delete_voice(
     Extension(voices): Extension<Arc<Voices>>,
     Path(id): Path<String>,
@@ -1201,8 +1310,9 @@ enum ResponseFormat {
 
 async fn transcribe(
     State(models): State<Arc<ModelManager>>,
-    mut multipart: Multipart,
+    multipart: Result<Multipart, MultipartRejection>,
 ) -> Result<Response, ApiError> {
+    let mut multipart = multipart?;
     let mut file = None;
     let mut model = None;
     let mut language = None;
@@ -1434,6 +1544,34 @@ impl From<MultipartError> for ApiError {
     }
 }
 
+/// A query string, or a multipart body, that cannot be read: the client's mistake, in OpenAI's
+/// error shape rather than axum's plain text.
+fn unreadable(status: StatusCode, message: String) -> ApiError {
+    ApiError {
+        status: if status.is_server_error() {
+            status
+        } else {
+            StatusCode::BAD_REQUEST
+        },
+        message,
+        param: None,
+        code: None,
+        retry_after: false,
+    }
+}
+
+impl From<QueryRejection> for ApiError {
+    fn from(error: QueryRejection) -> Self {
+        unreadable(error.status(), error.body_text())
+    }
+}
+
+impl From<MultipartRejection> for ApiError {
+    fn from(error: MultipartRejection) -> Self {
+        unreadable(error.status(), error.body_text())
+    }
+}
+
 impl From<JsonRejection> for ApiError {
     fn from(error: JsonRejection) -> Self {
         // Malformed JSON and wrong field types are the client's mistake, as OpenAI reports them.
@@ -1465,7 +1603,8 @@ impl From<AudioError> for ApiError {
             // Cancelled only happens once the client is gone and never sees the reply.
             AudioError::Undecodable
             | AudioError::TooShort
-            | AudioError::TooLong
+            | AudioError::TooLong(_)
+            | AudioError::NotFinite
             | AudioError::Cancelled => StatusCode::BAD_REQUEST,
         };
         Self {
@@ -1515,6 +1654,15 @@ mod tests {
 
     /// Serve stand-in models on a free port, with a voice store in `data`; returns the base URL.
     async fn serve(models: Arc<ModelManager>, data: &std::path::Path) -> String {
+        let detectors: Detectors = Arc::new(|| Box::pin(async { Ok(Box::new(Loudness) as _) }));
+        serve_with(models, data, detectors).await
+    }
+
+    async fn serve_with(
+        models: Arc<ModelManager>,
+        data: &std::path::Path,
+        detectors: Detectors,
+    ) -> String {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let bound = listener.local_addr().unwrap();
         let access = Access {
@@ -1522,8 +1670,20 @@ mod tests {
             origins: vec![ALLOWED.to_owned()],
         };
         let voices = Arc::new(Voices::open(data).unwrap());
-        tokio::spawn(async move { axum::serve(listener, router(models, voices, access)).await });
+        let app = router_with(models, voices, detectors, access);
+        tokio::spawn(async move { axum::serve(listener, app).await });
         format!("http://{bound}")
+    }
+
+    /// Speech, for the voice store's check, is any frame louder than -40 dBFS RMS. Silero itself
+    /// (which tells a tone or noise from speech) runs in the contract test.
+    struct Loudness;
+
+    impl Detector for Loudness {
+        fn speech_probability(&mut self, frame: &[f32; FRAME]) -> anyhow::Result<f32> {
+            let power = frame.iter().map(|s| s * s).sum::<f32>() / FRAME as f32;
+            Ok(if power.sqrt() > 0.01 { 0.97 } else { 0.02 })
+        }
     }
 
     /// A server for stand-in models `(id, footprint_mb, stand-in arguments)`, budget 100 MB.
@@ -2433,7 +2593,7 @@ mod tests {
             .collect()
     }
 
-    /// Every file under `dir`, relative to it.
+    /// Every file under `dir`, relative to it, but the store's empty lock file.
     fn files(dir: &std::path::Path) -> Vec<String> {
         let mut found = Vec::new();
         let mut pending = vec![dir.to_owned()];
@@ -2442,7 +2602,7 @@ mod tests {
                 let path = entry.unwrap().path();
                 if path.is_dir() {
                     pending.push(path);
-                } else {
+                } else if path != dir.join("lock") {
                     found.push(path.strip_prefix(dir).unwrap().display().to_string());
                 }
             }
@@ -2545,6 +2705,87 @@ mod tests {
         assert_eq!(files(&data), ["audit.log"]);
         let (_, listed) = get_json(&base, "/v1/audio/voices?model=tone").await;
         assert_eq!(listed["data"].as_array().unwrap().len(), 3);
+        models.shutdown().await;
+    }
+
+    /// Fails if a malformed query, a malformed multipart body or an unsupported method is
+    /// answered in any shape but OpenAI's error object.
+    #[tokio::test]
+    async fn malformed_requests_get_openais_error_shape() {
+        let (_standins, models, base) = server("gateway-shapes", &[]).await;
+        let client = reqwest::Client::new();
+        let voice = format!("/v1/audio/voices/voice_{}", "0".repeat(32));
+        for (request, status) in [
+            (
+                client.get(format!("{base}/v1/audio/voice_consents?limit=abc")),
+                400,
+            ),
+            (
+                client
+                    .post(format!("{base}/v1/audio/voice_consents"))
+                    .header(header::CONTENT_TYPE, "multipart/form-data")
+                    .body("no boundary"),
+                400,
+            ),
+            (
+                client
+                    .post(format!("{base}/v1/audio/transcriptions"))
+                    .header(header::CONTENT_TYPE, "text/plain")
+                    .body("not multipart"),
+                400,
+            ),
+            (client.get(format!("{base}{voice}")), 405),
+            (client.put(format!("{base}/v1/audio/voice_consents")), 405),
+        ] {
+            let response = request.send().await.unwrap();
+            let url = response.url().to_string();
+            assert_eq!(response.status().as_u16(), status, "{url}");
+            let body: Value = response.json().await.expect("a JSON body");
+            assert!(body["error"]["message"].is_string(), "{url}: {body}");
+            assert_eq!(body["error"]["type"], "invalid_request_error", "{url}");
+        }
+        models.shutdown().await;
+    }
+
+    /// Fails if a page skips consents, or orders those made in one second at random, or a cursor
+    /// whose consent has been deleted ends the list.
+    #[tokio::test]
+    async fn consent_pages_keep_their_order_past_a_deleted_cursor() {
+        let (_standins, models, base) = server("gateway-pages", &[]).await;
+        let mut made = Vec::new();
+        for _ in 0..6 {
+            made.push(new_consent(&base).await);
+        }
+        let ids = |page: &Value| -> Vec<String> {
+            page["data"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|c| c["id"].as_str().unwrap().to_owned())
+                .collect()
+        };
+        let (_, first) = get_json(&base, "/v1/audio/voice_consents?limit=2").await;
+        assert_eq!(ids(&first), made[..2]);
+        assert_eq!(first["has_more"], true);
+        // The cursor's own consent goes; the next page still starts after it.
+        let cursor = first["last_id"].as_str().unwrap();
+        assert_eq!(
+            delete(&base, &format!("/v1/audio/voice_consents/{cursor}"))
+                .await
+                .0,
+            StatusCode::OK
+        );
+        let (_, rest) = get_json(
+            &base,
+            &format!("/v1/audio/voice_consents?after={cursor}&limit=3"),
+        )
+        .await;
+        assert_eq!(ids(&rest), made[2..5]);
+        assert_eq!(rest["has_more"], true);
+        let last = rest["last_id"].as_str().unwrap();
+        let (_, end) = get_json(&base, &format!("/v1/audio/voice_consents?after={last}")).await;
+        assert_eq!(ids(&end), made[5..]);
+        assert_eq!(end["has_more"], false);
         models.shutdown().await;
     }
 
@@ -2782,6 +3023,75 @@ mod tests {
         models.shutdown().await;
     }
 
+    /// Fails if a recording without enough speech, as the detector finds it, is kept as a consent
+    /// or a voice sample, or if either is made when no detector can be loaded.
+    #[tokio::test]
+    async fn consents_and_samples_must_hold_speech() {
+        let (standins, models, base) =
+            server_with("gateway-speech", &[("tone", 10, &[])], CLONES).await;
+        let data = standins.dir.join("data");
+        // Above the silence floor, below the stand-in detector's speech.
+        let quiet = recording(3.0, 0.005);
+        let fields = [
+            ("name", &b"Asha"[..], false),
+            ("language", &b"en"[..], false),
+            ("recording", &quiet[..], true),
+        ];
+        let response = upload(&base, "/v1/audio/voice_consents", &fields).await;
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        let body: Value = response.json().await.unwrap();
+        assert_eq!(body["error"]["param"], "recording");
+        assert!(
+            body["error"]["message"]
+                .as_str()
+                .unwrap()
+                .contains("0.0 seconds of speech"),
+            "{body}"
+        );
+        let consent = new_consent(&base).await;
+        // 1.5 s of speech in a 4 s sample: a sample needs two.
+        let mut half = recording(1.5, 0.3);
+        let quiet = recording(2.5, 0.005);
+        half.extend_from_slice(&quiet[44..]);
+        let length = (half.len() - 44) as u32;
+        half[40..44].copy_from_slice(&length.to_le_bytes());
+        let fields = [
+            ("name", &b"Asha"[..], false),
+            ("consent", consent.as_bytes(), false),
+            ("audio_sample", &half[..], true),
+        ];
+        let response = upload(&base, "/v1/audio/voices", &fields).await;
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        let body: Value = response.json().await.unwrap();
+        assert_eq!(body["error"]["param"], "audio_sample", "{body}");
+        let message = body["error"]["message"].as_str().unwrap();
+        assert!(message.contains("1.5 seconds of speech"), "{body}");
+        assert_eq!(files(&data.join("voices")), Vec::<String>::new());
+        models.shutdown().await;
+
+        // No detector: nothing is made unchecked.
+        let other = standins.dir.join("data-undetected");
+        let detectors: Detectors =
+            Arc::new(|| Box::pin(async { Err(anyhow!("no detector here")) }));
+        let base = serve_with(models.clone(), &other, detectors).await;
+        let fields = [
+            ("name", &b"Asha"[..], false),
+            ("language", &b"en"[..], false),
+            ("recording", &recording(2.0, 0.3)[..], true),
+        ];
+        let response = upload(&base, "/v1/audio/voice_consents", &fields).await;
+        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+        let body: Value = response.json().await.unwrap();
+        assert!(
+            body["error"]["message"]
+                .as_str()
+                .unwrap()
+                .contains("no detector here"),
+            "{body}"
+        );
+        assert_eq!(files(&other), Vec::<String>::new());
+    }
+
     /// Fails if a consent deleted while a request waits for the model's turn can still be cloned
     /// from: deleting a consent is how it is revoked.
     #[tokio::test]
@@ -2885,6 +3195,42 @@ mod tests {
         let over = vec![0_u8; MAX_RECORDING_BYTES + 1];
         let (status, _) = consent_with(b"Asha", b"en", &over).await;
         assert_eq!(status, StatusCode::PAYLOAD_TOO_LARGE);
+        // Twenty minutes in 9.6 MB: refused by the decoder at 61 s, not once it is all unpacked
+        // (the message is the decoder's limit, not the duration check after it).
+        let spec = hound::WavSpec {
+            channels: 1,
+            sample_rate: 8000,
+            bits_per_sample: 8,
+            sample_format: hound::SampleFormat::Int,
+        };
+        let mut long = std::io::Cursor::new(Vec::new());
+        let mut writer = hound::WavWriter::new(&mut long, spec).unwrap();
+        for i in 0..20 * 60 * 8000 {
+            writer.write_sample((i % 50) as i8 - 25).unwrap();
+        }
+        writer.finalize().unwrap();
+        let (status, body) = consent_with(b"Asha", b"en", long.get_ref()).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert_eq!(
+            body["error"]["message"],
+            "`recording` is longer than 60 seconds"
+        );
+        // NaN is not quieter than the silence threshold, nor anything else: refused at decode.
+        let spec = hound::WavSpec {
+            bits_per_sample: 32,
+            sample_format: hound::SampleFormat::Float,
+            sample_rate: voices::SAMPLE_RATE,
+            ..spec
+        };
+        let mut nan = std::io::Cursor::new(Vec::new());
+        let mut writer = hound::WavWriter::new(&mut nan, spec).unwrap();
+        for _ in 0..2 * voices::SAMPLE_RATE {
+            writer.write_sample(f32::NAN).unwrap();
+        }
+        writer.finalize().unwrap();
+        let (status, body) = consent_with(b"Asha", b"en", nan.get_ref()).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+        assert_eq!(body["error"]["param"], "recording");
 
         let consent = new_consent(&base).await;
         for (extra, param) in [

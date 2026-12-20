@@ -17,7 +17,7 @@ limits = [
     "Each voice is trained on some languages only (see the model card); other combinations are cross-lingual and may sound less native. No voice is trained on Assamese.",
     "English words inside Indic sentences vary by voice.",
     "One generation at a time.",
-    "Speaks in a stored voice (POST /v1/audio/voices) as well as its own: cloning is the model's, the consent each stored voice needs and the audit of its use are VoxBridge's. Maya Research advises a clean 3 to 10 s sample of one speaker; with the extension field `transcript` the model follows the sample itself, without it only the speaker's embedding.",
+    "Speaks in a stored voice (POST /v1/audio/voices) as well as its own: cloning is the model's, the consent each stored voice needs and the audit of its use are VoxBridge's. VoxBridge checks only that the consent recording and the sample hold speech, not what the consent says nor that it is the sample's speaker; and with no authentication, anyone who can reach the server can speak in its stored voices. Maya Research advises a clean 3 to 10 s sample of one speaker; with the extension field `transcript` the model follows the sample itself, without it only the speaker's embedding.",
 ]
 
 # code: LICENSE in github.com/MayaResearch/maya2-native (Apache-2.0).
@@ -71,7 +71,10 @@ quantization = "bf16"
 # peak 6.3 to 6.5 GB with the sample's transcript and 5.7 to 5.8 GB without, against 5.6 GB for a
 # named voice in the same run. First audio, medians of three runs of three: 1.6 s with the
 # transcript, 1.2 s without, 1.0 s in a named voice.
+# Footprint: the worker process's (footprint(1)) once loaded and warmed up, which now includes a
+# synthesis in a stored voice: 6831 MB (5950 MB before cloning was served). The same process read
+# 8879 MB after some 60 more syntheses, so MLX's cache grows past this with use.
 [backends.measured]
-footprint_mb = 5950
+footprint_mb = 6850
 real_time_factor = 0.9
 time_to_first_audio_ms = 360

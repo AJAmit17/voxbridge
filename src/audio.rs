@@ -33,7 +33,10 @@ pub enum AudioError {
     /// ffmpeg failed or timed out. Its message goes to the server log, not the client.
     Undecodable,
     TooShort,
-    TooLong,
+    /// Longer than this many seconds; decoding stopped there.
+    TooLong(usize),
+    /// A sample is NaN or infinite: no audio has those.
+    NotFinite,
     /// The caller cancelled the decode; ffmpeg was ended.
     Cancelled,
     Io(io::Error),
@@ -49,7 +52,8 @@ impl fmt::Display for AudioError {
             ),
             Self::Undecodable => write!(f, "could not decode the audio file"),
             Self::TooShort => write!(f, "audio is shorter than 0.1 seconds"),
-            Self::TooLong => write!(f, "audio is longer than 30 minutes"),
+            Self::TooLong(seconds) => write!(f, "audio is longer than {seconds} seconds"),
+            Self::NotFinite => write!(f, "audio has samples that are not finite numbers"),
             Self::Cancelled => write!(f, "decoding was cancelled"),
             Self::Io(e) => write!(f, "decoding audio: {e}"),
         }
@@ -61,17 +65,19 @@ impl std::error::Error for AudioError {}
 /// Decode any audio file to 16 kHz mono `f32` samples. Blocks: it may run a subprocess,
 /// which is ended as soon as `cancel` is set.
 pub fn decode(file: &[u8], cancel: &AtomicBool) -> Result<Vec<f32>, AudioError> {
-    decode_at(file, INPUT_SAMPLE_RATE, cancel)
+    decode_at(file, INPUT_SAMPLE_RATE, MAX_AUDIO_SECONDS as usize, cancel)
 }
 
-/// As [`decode`], to mono at `sample_rate`. Shorter than 0.1 s or longer than 30 minutes is an
-/// error.
+/// As [`decode`], to mono at `sample_rate`. Shorter than 0.1 s is an error, and so is longer than
+/// `max_seconds`: decoding stops there rather than holding the rest. So is any sample that is
+/// not a finite number.
 pub fn decode_at(
     file: &[u8],
     sample_rate: u32,
+    max_seconds: usize,
     cancel: &AtomicBool,
 ) -> Result<Vec<f32>, AudioError> {
-    let max_samples = MAX_AUDIO_SECONDS as usize * sample_rate as usize;
+    let max_samples = max_seconds * sample_rate as usize;
     let samples = match read_wav_mono(file, sample_rate) {
         Some(samples) => samples,
         None => run_decoder(
@@ -80,13 +86,20 @@ pub fn decode_at(
             cancel,
             DECODE_TIMEOUT,
             max_samples,
-        )?,
+        )
+        .map_err(|e| match e {
+            AudioError::TooLong(_) => AudioError::TooLong(max_seconds),
+            e => e,
+        })?,
     };
     if samples.len() < sample_rate as usize / 10 {
         return Err(AudioError::TooShort);
     }
     if samples.len() > max_samples {
-        return Err(AudioError::TooLong);
+        return Err(AudioError::TooLong(max_seconds));
+    }
+    if !samples.iter().all(|s| s.is_finite()) {
+        return Err(AudioError::NotFinite);
     }
     Ok(samples)
 }
@@ -264,7 +277,7 @@ fn run_decoder(
         }
         Ended::Exited(status) => match samples.map_err(AudioError::Io)? {
             // Stopped reading at the limit; the decoder then failed on its closed pipe.
-            None => Err(AudioError::TooLong),
+            None => Err(AudioError::TooLong(0)),
             Some(samples) if status.success() => Ok(samples),
             Some(_) => {
                 eprintln!("decoder failed ({status}): {messages:?}");
@@ -508,6 +521,54 @@ mod tests {
             assert!(matches!(err, AudioError::TooShort), "{err}");
         }
         assert!(decode(&wav(16_000, std::iter::repeat_n(0, 1600)), &not_cancelled()).is_ok());
+    }
+
+    /// A float WAV of `samples` at `sample_rate`.
+    fn float_wav(sample_rate: u32, samples: &[f32]) -> Vec<u8> {
+        let spec = hound::WavSpec {
+            channels: 1,
+            sample_rate,
+            bits_per_sample: 32,
+            sample_format: hound::SampleFormat::Float,
+        };
+        let mut file = Cursor::new(Vec::new());
+        let mut writer = hound::WavWriter::new(&mut file, spec).unwrap();
+        for &s in samples {
+            writer.write_sample(s).unwrap();
+        }
+        writer.finalize().unwrap();
+        file.into_inner()
+    }
+
+    /// Fails if NaN or infinite samples pass, read directly or through ffmpeg: a NaN has no
+    /// loudness, so it would pass a silence check and be stored as digital silence.
+    #[test]
+    fn samples_that_are_not_numbers_are_refused() {
+        for bad in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            let mut samples = vec![0.1_f32; 16_000];
+            samples[8000] = bad;
+            for rate in [16_000, 44_100] {
+                let err = decode(&float_wav(rate, &samples), &not_cancelled()).unwrap_err();
+                assert!(
+                    matches!(err, AudioError::NotFinite),
+                    "{bad} at {rate}: {err}"
+                );
+            }
+        }
+        assert!(decode(&float_wav(16_000, &[0.1; 16_000]), &not_cancelled()).is_ok());
+    }
+
+    /// Fails if a decode runs past its limit: the samples are read from an endless stream, so
+    /// only stopping at the limit returns at all.
+    #[test]
+    fn decoding_stops_at_its_limit() {
+        assert_eq!(read_samples(io::repeat(0), 1000).unwrap(), None);
+        // And the limit is the caller's: 2 s of audio, asked for at most 1 s.
+        for rate in [16_000, 44_100] {
+            let file = wav(rate, std::iter::repeat_n(1000, 2 * rate as usize));
+            let err = decode_at(&file, 16_000, 1, &not_cancelled()).unwrap_err();
+            assert!(matches!(err, AudioError::TooLong(1)), "{err}");
+        }
     }
 
     #[test]
