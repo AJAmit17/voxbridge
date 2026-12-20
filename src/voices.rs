@@ -276,6 +276,24 @@ impl Voices {
     /// The voice `id` and its sample, if its consent is complete.
     pub fn reference(&self, id: &str) -> Result<Reference, Refusal> {
         let _held = self.lock.lock().unwrap();
+        self.load(id)
+    }
+
+    /// Start a synthesis by `model` in the voice `id`: the voice and its sample as
+    /// [`Self::reference`] gives them now, and the audit line, under one lock, so a consent deleted
+    /// at any moment before this wins. A synthesis that cannot be recorded must not run.
+    pub fn begin_synthesis(&self, id: &str, model: &str) -> Result<Reference, Refusal> {
+        let _held = self.lock.lock().unwrap();
+        let reference = self.load(id)?;
+        let event = Event::new("speech.cloned")
+            .voice(id)
+            .consent(&reference.voice.consent)
+            .model(model);
+        self.try_audit(&event)?;
+        Ok(reference)
+    }
+
+    fn load(&self, id: &str) -> Result<Reference, Refusal> {
         let voice = self.read_voice(id).ok_or(Refusal::NotFound)?;
         if self.complete_consent(&voice.consent).is_none() {
             return Err(Refusal::NoConsent);
@@ -283,17 +301,6 @@ impl Voices {
         let dir = self.dir(VOICES, id).ok_or(Refusal::NotFound)?;
         let pcm = read_pcm(&dir.join("sample.wav"))?;
         Ok(Reference { voice, pcm })
-    }
-
-    /// Record that `model` is starting a synthesis in `voice`. A synthesis that cannot be
-    /// recorded must not run.
-    pub fn record_synthesis(&self, voice: &Voice, model: &str) -> io::Result<()> {
-        let _held = self.lock.lock().unwrap();
-        let event = Event::new("speech.cloned")
-            .voice(&voice.id)
-            .consent(&voice.consent)
-            .model(model);
-        self.try_audit(&event)
     }
 
     /// `<root>/<kind>/<id>`, for an id of exactly the shape this store makes and nothing else.
@@ -664,7 +671,7 @@ mod tests {
         let voice = store
             .create_voice("Asha", &consent.id, &audio(), Some(("Secret words.", "en")))
             .unwrap();
-        store.record_synthesis(&voice, "maya2-native").unwrap();
+        store.begin_synthesis(&voice.id, "maya2-native").unwrap();
         store.delete_consent(&consent.id).unwrap();
         let lines = audit_lines(&store);
         let events: Vec<_> = lines.iter().map(|l| l["event"].as_str().unwrap()).collect();

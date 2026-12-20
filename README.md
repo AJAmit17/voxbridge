@@ -57,7 +57,7 @@ voice = client.audio.voices.create(name="Asha", consent=consent.id, audio_sample
 client.audio.speech.create(model="maya2-native", voice={"id": voice.id}, input="नमस्ते", extra_body={"language": "hi"})
 ```
 
-VoxBridge keeps the consent recording as evidence; it does not check what it says or that it is the sample's speaker. Recordings live under `--data-dir` (by default `~/Library/Application Support/VoxBridge` on macOS, `~/.local/share/voxbridge` elsewhere), readable by your user only, with `audit.log` beside them: one line per consent and voice made or deleted and per synthesis in a stored voice, holding ids, model and time. Deleting a consent deletes every voice made under it.
+VoxBridge keeps the consent recording as evidence; it does not check what it says or that it is the sample's speaker. Recordings live under `--data-dir` (by default `~/Library/Application Support/VoxBridge` on macOS, `~/.local/share/voxbridge` elsewhere), readable by your user only, with `audit.log` beside them: one line per consent and voice made or deleted and per synthesis in a stored voice, holding ids, model and time. Deleting a consent deletes every voice made under it, and refuses every request in those voices from then on, including one already waiting for the model; a synthesis already streaming finishes.
 
 ## The Lab
 

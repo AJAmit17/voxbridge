@@ -413,6 +413,22 @@ async fn list_consents(
     })))
 }
 
+/// Why a stored voice cannot be spoken in, as the API says it.
+fn unusable(voice: &str, refusal: Refusal) -> ApiError {
+    match refusal {
+        Refusal::NotFound | Refusal::Full => ApiError::not_found(
+            "voice",
+            "voice_not_found",
+            format!("voice `{voice}` does not exist"),
+        ),
+        Refusal::NoConsent => ApiError::invalid(
+            "voice",
+            format!("voice `{voice}` has no complete consent record; it cannot be used"),
+        ),
+        Refusal::Io(e) => ApiError::internal(e),
+    }
+}
+
 fn no_consent(id: &str) -> ApiError {
     ApiError::not_found(
         "consent_id",
@@ -787,21 +803,8 @@ async fn speak(
     // any worker starts.
     let reference = if stored {
         let (voice, voices) = (voice.clone(), voices.clone());
-        let found = blocking(move || {
-            voices.reference(&voice).map_err(|e| match e {
-                Refusal::NotFound | Refusal::Full => ApiError::not_found(
-                    "voice",
-                    "voice_not_found",
-                    format!("voice `{voice}` does not exist"),
-                ),
-                Refusal::NoConsent => ApiError::invalid(
-                    "voice",
-                    format!("voice `{voice}` has no complete consent record; it cannot be used"),
-                ),
-                Refusal::Io(e) => ApiError::internal(e),
-            })
-        })
-        .await?;
+        let found =
+            blocking(move || voices.reference(&voice).map_err(|e| unusable(&voice, e))).await?;
         if let Some(language) = &found.voice.language
             && !manifest.languages.contains(language)
         {
@@ -819,10 +822,21 @@ async fn speak(
         .text_to_speech(id)
         .await
         .map_err(ApiError::unavailable)?;
-    if let Some(reference) = &reference {
-        let (voice, model, voices) = (reference.voice.clone(), id.clone(), voices.clone());
-        blocking(move || Ok(voices.record_synthesis(&voice, &model)?)).await?;
-    }
+    // Checked again now that the request has its turn, which can take minutes: a consent deleted
+    // meanwhile wins. Only the sample loaded here is used. A synthesis already streaming when its
+    // consent is deleted finishes.
+    let reference = match reference {
+        Some(earlier) => {
+            let (voice, model, voices) = (earlier.voice.id, id.clone(), voices.clone());
+            let begun = blocking(move || {
+                voices
+                    .begin_synthesis(&voice, &model)
+                    .map_err(|e| unusable(&voice, e))
+            });
+            Some(begun.await?)
+        }
+        None => None,
+    };
     // Only now that the request has its turn, so requests waiting for one hold no process.
     // Killed on drop; `stream_speech` kills and reaps it.
     let encoder = encoder
@@ -2450,6 +2464,46 @@ mod tests {
         assert_eq!(response.status(), StatusCode::BAD_REQUEST);
         assert!(files(&standins.dir.join("data")).is_empty());
         assert!(!standins.events("tone").contains("reference ["));
+        models.shutdown().await;
+    }
+
+    /// Fails if a consent deleted while a request waits for the model's turn can still be cloned
+    /// from: deleting a consent is how it is revoked.
+    #[tokio::test]
+    async fn a_consent_deleted_while_a_request_waits_is_not_cloned_from() {
+        // Each request takes the model's one turn for about 1.5 s.
+        let paced = &["--seconds", "3"][..];
+        let (standins, models, base) =
+            server_with("gateway-revoked", &[("tone", 10, paced)], CLONES).await;
+        let data = standins.dir.join("data");
+        let consent = new_consent(&base).await;
+        let (_, voice) = new_voice(&base, &consent, &[]).await;
+        let mut first = speak(&base, tone(json!({"response_format": "pcm"}))).await;
+        assert_eq!(first.status(), StatusCode::OK);
+        let reader = tokio::spawn(async move { while let Ok(Some(_)) = first.chunk().await {} });
+        let waiting = tokio::spawn({
+            let base = base.clone();
+            let body = json!({"model": "tone", "input": "hi", "voice": voice["id"], "response_format": "pcm"});
+            async move {
+                let response = speak(&base, body).await;
+                (response.status(), response.json::<Value>().await.ok())
+            }
+        });
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert!(!waiting.is_finished(), "it did not wait for the turn");
+        let (status, _) = delete(&base, &format!("/v1/audio/voice_consents/{consent}")).await;
+        assert_eq!(status, StatusCode::OK);
+        let (status, body) = waiting.await.unwrap();
+        assert_eq!(status, StatusCode::NOT_FOUND, "{body:?}");
+        assert_eq!(body.unwrap()["error"]["code"], "voice_not_found");
+        reader.await.unwrap();
+        assert_eq!(
+            last_reference(&standins),
+            "reference null",
+            "it was cloned from"
+        );
+        let events: Vec<_> = audit(&data).iter().map(|l| l["event"].clone()).collect();
+        assert!(!events.contains(&json!("speech.cloned")), "{events:?}");
         models.shutdown().await;
     }
 
