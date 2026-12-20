@@ -1,0 +1,21 @@
+[package]
+name = "voxbridge"
+version = "0.1.0"
+edition = "2024"
+description = "A voice runtime: open-weight speech models behind one OpenAI-compatible API"
+license = "Apache-2.0"
+repository = "https://github.com/AJAmit17/voxbridge"
+
+[dependencies]
+
+ort = "=2.0.0-rc.15"
+whisper-rs = "0.16.0"
+
+[features]
+# Accelerators are opt-in so the default build is portable.
+metal = ["whisper-rs/metal"]
+coreml = ["ort/coreml"]
+cuda = ["whisper-rs/cuda", "ort/cuda"]
+
+[dev-dependencies]
+hound = "3.5.1"

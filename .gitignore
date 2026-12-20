@@ -1,0 +1,45 @@
+# Rust
+/target/
+
+# Python
+.venv/
+__pycache__/
+*.pyc
+.ruff_cache/
+.pytest_cache/
+
+# Web
+node_modules/
+.next/
+
+# Model weights and audio scratch never live in the repo
+*.safetensors
+*.gguf
+*.onnx
+*.bin
+*.pt
+/scratch/
+
+# Benchmark raw outputs (reports are committed deliberately, raw runs are not)
+/bench-runs/
+
+# Planning documents stay out of the repo
+/docs/plans/
+/docs/superpowers/
+/docs/specs/
+plan.md
+PLAN.md
+plan-*.md
+*-plan.md
+*_plan.md
+roadmap.md
+ROADMAP.md
+
+# Local assistant tooling stays on each developer's machine
+.claude/
+CLAUDE.md
+
+# OS / editors
+.DS_Store
+.idea/
+.vscode/

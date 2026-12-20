@@ -1,0 +1,9 @@
+#!/bin/sh
+# Format and lint gate. Tests run separately.
+set -e
+[ -d /opt/homebrew/opt/rustup/bin ] && PATH="/opt/homebrew/opt/rustup/bin:$PATH"
+cargo fmt --check
+cargo clippy --all-targets --quiet -- -D warnings
+if git diff --cached --name-only | grep -q '^python/.*\.py$'; then
+    (cd python && uv run ruff check . && uv run ruff format --check .)
+fi
