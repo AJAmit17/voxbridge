@@ -77,6 +77,25 @@ struct State<T> {
     closed: bool,
 }
 
+impl<T: Resident> State<T> {
+    /// Memory of the models other than `id` that cannot be ended to make room for it: those in
+    /// use and those starting.
+    fn busy_mb(&self, id: &str) -> u64 {
+        self.models
+            .iter()
+            .filter(|(other, entry)| {
+                *other != id
+                    && match &entry.phase {
+                        Phase::Idle => false,
+                        Phase::Starting { .. } => true,
+                        Phase::Ready(value) => entry.users > 0 && value.alive(),
+                    }
+            })
+            .map(|(_, entry)| entry.footprint_mb)
+            .sum()
+    }
+}
+
 type Shared<T> = Arc<Mutex<State<T>>>;
 
 pub struct Supervisor<T> {
@@ -84,7 +103,8 @@ pub struct Supervisor<T> {
     state: Shared<T>,
     /// Held through each start, from choosing what to end until the new model is up, so two
     /// starts never count the same free memory.
-    // ponytail: one model starts at a time; a slow start (a first download) delays other cold starts.
+    // ponytail: one model starts at a time; a slow start (a first download) delays other cold
+    // starts, whose requests stop waiting (see the manager) while the starts carry on in turn.
     starting: Arc<tokio::sync::Mutex<()>>,
 }
 
@@ -166,7 +186,19 @@ impl<T: Resident> Supervisor<T> {
             if state.closed {
                 return Err(StartError::Closed);
             }
+            let busy_mb = state.busy_mb(id);
             let entry = state.models.get_mut(id).expect("model is registered");
+            // A model that cannot fit beside those in use is refused at once, not after waiting
+            // behind other starts. Starting it rechecks, since more may be in use by then.
+            let up = matches!(&entry.phase, Phase::Ready(v) if v.alive())
+                || matches!(entry.phase, Phase::Starting { .. });
+            if !up && entry.footprint_mb + busy_mb > self.budget_mb {
+                return Err(StartError::NoRoom {
+                    needed_mb: entry.footprint_mb,
+                    busy_mb,
+                    budget_mb: self.budget_mb,
+                });
+            }
             // Counted from here on, so the model cannot be ended between starting and use.
             entry.users += 1;
             let user = User {
@@ -576,6 +608,35 @@ mod tests {
         // Ending `a` alone would not have made room, so it was left running.
         assert_eq!(factory.ended("a"), [false]);
         assert_eq!(factory.starts(), 2);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_model_that_cannot_fit_is_refused_without_waiting_behind_another_start() {
+        let supervisor = Arc::new(supervisor(100, &[("a", 60), ("b", 60)]));
+        let factory = Factory::default();
+        let (s, start) = (
+            supervisor.clone(),
+            factory.start("a", Duration::from_secs(600)),
+        );
+        let a = tokio::spawn(async move { s.acquire("a", start).await.map(drop) });
+        tokio::time::sleep(QUICK).await;
+        let asked = tokio::time::Instant::now();
+        let err = supervisor
+            .acquire("b", factory.start("b", QUICK))
+            .await
+            .err()
+            .unwrap();
+        assert!(
+            matches!(err, StartError::NoRoom { busy_mb: 60, .. }),
+            "{err}"
+        );
+        assert!(
+            asked.elapsed() < Duration::from_secs(1),
+            "{:?}",
+            asked.elapsed()
+        );
+        assert_eq!(factory.starts(), 1);
+        a.abort();
     }
 
     #[tokio::test]

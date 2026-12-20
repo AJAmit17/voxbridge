@@ -11,7 +11,7 @@ voices = [
     "Abhay", "Nivedita", "Ishwari", "Ritvik", "Vrinda", "Sreekar", "Kayal", "Shaunak", "Akshat", "Tanushree",
 ]
 limits = [
-    "Output stops at 2 minutes of speech per request (mlx-audio's default of 1500 frames of 80 ms); VoxBridge does not split longer text yet.",
+    "Speech per request is capped at 0.32 s per character of normalised text plus 10 s; reaching the cap fails the response instead of ending it early.",
     "Speed is fixed at 1.0.",
     "Without `language`, text is read as English (`en`).",
     "Each voice is trained on some languages only (see the model card); other combinations are cross-lingual and may sound less native. No voice is trained on Assamese.",
@@ -21,11 +21,18 @@ limits = [
 
 # code: LICENSE in github.com/MayaResearch/maya2-native (Apache-2.0).
 # weights: the Hugging Face card's license metadata and its License section (Apache-2.0); not gated (Hub API, 2026-12-20).
-# Bundled: the Mimi codec weights (kyutai/moshiko-pytorch-bf16, CC-BY-4.0), listed in THIRD_PARTY_NOTICES.md.
 [license]
 code = "Apache-2.0"
 weights = "Apache-2.0"
 gated = false
+
+# Maya 2 speaks through Kyutai's Mimi codec, whose weights it cannot run without: the file
+# tokenizer-e351c8d8-checkpoint125.safetensors (CC-BY-4.0, also in THIRD_PARTY_NOTICES.md).
+[[requires]]
+name = "codec"
+repository = "kyutai/moshiko-pytorch-bf16"
+revision = "2bfc9ae6e89079a5cc7ed2a68436010d91a3d289"
+license = "CC-BY-4.0"
 
 # The model also clones voices from reference audio. VoxBridge does not serve cloning yet (it
 # needs stored consent records), so the capability is left out.
@@ -39,9 +46,8 @@ runtime = "worker"
 command = [
     "uv", "run", "--directory", "python", "--extra", "mlx",
     "python", "workers/maya2.py",
-    "--port", "{port}",
     "--repository", "{repository}", "--revision", "{revision}",
-    "--codec", "kyutai/moshiko-pytorch-bf16", "--codec-revision", "2bfc9ae6e89079a5cc7ed2a68436010d91a3d289",
+    "--codec", "{codec.repository}", "--codec-revision", "{codec.revision}",
 ]
 quantization = "bf16"
 

@@ -34,6 +34,20 @@ pub struct Manifest {
     /// Set by [`Registry::opt_in`]: an experimental model is served only once opted in.
     #[serde(skip)]
     opted_in: bool,
+    /// Weights from other repositories the model cannot run without, such as an audio codec.
+    #[serde(default)]
+    pub requires: Vec<Requirement>,
+}
+
+/// Weights a model needs from a repository of their own, under a license of their own.
+#[derive(Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct Requirement {
+    /// What worker commands call it: `{<name>.repository}` and `{<name>.revision}`.
+    pub name: String,
+    pub repository: String,
+    pub revision: String,
+    pub license: String,
 }
 
 #[derive(Debug, Deserialize, Serialize)]
@@ -81,8 +95,9 @@ pub struct Backend {
     #[serde(default)]
     pub files: Vec<String>,
     /// How to start a worker process for this model: program and arguments, run from the
-    /// directory above the models directory. `{port}` becomes the loopback port the worker
-    /// must listen on, `{repository}` and `{revision}` the manifest's own fields.
+    /// directory above the models directory (see [`crate::worker`] for the protocol).
+    /// `{repository}` and `{revision}` become the manifest's own fields, `{<name>.repository}`
+    /// and `{<name>.revision}` those of the requirement called `<name>`.
     pub command: Option<Vec<String>>,
     pub quantization: Option<String>,
     pub measured: Option<Measured>,
@@ -141,29 +156,30 @@ impl Manifest {
     }
 
     fn validate(&self) -> anyhow::Result<()> {
-        // Both parts become cache directory names, so neither may climb out of the cache.
-        let part_ok = |part: &str| {
-            !part.is_empty()
-                && part != "."
-                && part != ".."
-                && part
-                    .bytes()
-                    .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
-        };
-        ensure!(
-            matches!(self.repository.split_once('/'), Some((owner, name)) if part_ok(owner) && part_ok(name)),
-            "field `repository`: expected `owner/name` of letters, digits, `.`, `_` and `-`, got `{}`",
-            self.repository
-        );
-        ensure!(
-            self.revision.len() == 40
-                && self
-                    .revision
-                    .bytes()
-                    .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)),
-            "field `revision`: expected a 40-character commit hash, got `{}`",
-            self.revision
-        );
+        check_pin("", &self.repository, &self.revision)?;
+        for (i, requirement) in self.requires.iter().enumerate() {
+            check_pin("requires.", &requirement.repository, &requirement.revision)?;
+            ensure!(
+                !requirement.name.is_empty()
+                    && requirement
+                        .name
+                        .bytes()
+                        .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_'),
+                "field `requires.name`: expected lowercase letters, digits and `_`, got `{}`",
+                requirement.name
+            );
+            ensure!(
+                self.requires[..i]
+                    .iter()
+                    .all(|r| r.name != requirement.name),
+                "field `requires.name`: `{}` is listed twice",
+                requirement.name
+            );
+            ensure!(
+                !requirement.license.is_empty(),
+                "field `requires.license`: empty"
+            );
+        }
         ensure!(!self.tasks.is_empty(), "field `tasks`: empty");
         ensure!(!self.backends.is_empty(), "field `backends`: empty");
         ensure!(
@@ -214,17 +230,41 @@ impl Manifest {
                         backend.file.is_none(),
                         "field `backends.file`: a worker loads its own weights"
                     );
+                    let command = backend.command.as_deref().unwrap_or_default();
                     ensure!(
-                        backend
-                            .command
-                            .as_ref()
-                            .is_some_and(|c| c.iter().any(|a| a.contains("{port}"))),
-                        "field `backends.command`: a worker needs a command that takes `{{port}}`"
+                        !command.is_empty(),
+                        "field `backends.command`: a worker needs a command"
                     );
+                    // Every placeholder must name something, so none reaches the worker as is.
+                    for arg in self.worker_command(command) {
+                        ensure!(
+                            !arg.contains(['{', '}']),
+                            "field `backends.command`: `{arg}` has a placeholder that names nothing \
+                             (workers choose their own port, so `{{port}}` is not one)"
+                        );
+                    }
                 }
             }
         }
         Ok(())
+    }
+
+    /// `command` with its placeholders filled in from this manifest.
+    pub fn worker_command(&self, command: &[String]) -> Vec<String> {
+        command
+            .iter()
+            .map(|arg| {
+                let mut arg = arg
+                    .replace("{repository}", &self.repository)
+                    .replace("{revision}", &self.revision);
+                for r in &self.requires {
+                    arg = arg
+                        .replace(&format!("{{{}.repository}}", r.name), &r.repository)
+                        .replace(&format!("{{{}.revision}}", r.name), &r.revision);
+                }
+                arg
+            })
+            .collect()
     }
 
     pub fn has_task(&self, task: Task) -> bool {
@@ -262,6 +302,31 @@ impl Manifest {
             .find(|v| v.eq_ignore_ascii_case(name))
             .map(String::as_str)
     }
+}
+
+/// A Hugging Face repository and revision, as `field` prefixes name them in errors.
+fn check_pin(field: &str, repository: &str, revision: &str) -> anyhow::Result<()> {
+    // Both parts become cache directory names, so neither may climb out of the cache.
+    let part_ok = |part: &str| {
+        !part.is_empty()
+            && part != "."
+            && part != ".."
+            && part
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
+    };
+    ensure!(
+        matches!(repository.split_once('/'), Some((owner, name)) if part_ok(owner) && part_ok(name)),
+        "field `{field}repository`: expected `owner/name` of letters, digits, `.`, `_` and `-`, got `{repository}`"
+    );
+    ensure!(
+        revision.len() == 40
+            && revision
+                .bytes()
+                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)),
+        "field `{field}revision`: expected a 40-character commit hash, got `{revision}`"
+    );
+    Ok(())
 }
 
 impl Backend {
@@ -451,6 +516,8 @@ mod tests {
         assert!(maya.has_task(Task::Tts));
         assert_eq!(maya.voice("ahana"), Some("Ahana"));
         assert_eq!(maya.backends[0].runtime, Runtime::Worker);
+        assert_eq!(maya.requires[0].name, "codec");
+        assert_eq!(maya.requires[0].license, "CC-BY-4.0");
     }
 
     const WORKER: &str = r#"
@@ -462,10 +529,16 @@ mod tests {
         voices = ["Ahana"]
         license = { code = "MIT", weights = "MIT", gated = false }
 
+        [[requires]]
+        name = "codec"
+        repository = "owner/codec"
+        revision = "2bfc9ae6e89079a5cc7ed2a68436010d91a3d289"
+        license = "CC-BY-4.0"
+
         [[backends]]
         platform = "macos-arm64"
         runtime = "worker"
-        command = ["python3", "worker.py", "--port", "{port}"]
+        command = ["python3", "worker.py", "--model={repository}@{revision}", "--codec", "{codec.repository}", "{codec.revision}"]
         measured = { footprint_mb = 5949.5 }
     "#;
 
@@ -476,16 +549,29 @@ mod tests {
         assert_eq!(m.backends[0].footprint_mb(), 5950);
         assert_eq!(m.voice("AHANA"), Some("Ahana"));
         assert_eq!(m.voice("alloy"), None);
+        assert_eq!(m.requires[0].license, "CC-BY-4.0");
+        assert_eq!(
+            m.worker_command(m.backends[0].command.as_ref().unwrap()),
+            [
+                "python3",
+                "worker.py",
+                "--model=owner/speaker@5359861c739e955e79d9a303bcbc70fb988958b1",
+                "--codec",
+                "owner/codec",
+                "2bfc9ae6e89079a5cc7ed2a68436010d91a3d289",
+            ]
+        );
     }
 
     #[test]
-    fn a_worker_needs_a_command_with_a_port_and_no_file() {
+    fn a_worker_needs_a_command_with_known_placeholders_and_no_file() {
+        let command = r#"command = ["python3", "worker.py", "--model={repository}@{revision}", "--codec", "{codec.repository}", "{codec.revision}"]"#;
         for (from, to) in [
-            (
-                r#"command = ["python3", "worker.py", "--port", "{port}"]"#,
-                "",
-            ),
-            (r#""--port", "{port}""#, r#""--port", "8000""#),
+            (command, ""),
+            (command, "command = []"),
+            // The worker chooses its port; a manifest that still names one is out of date.
+            (r#""worker.py""#, r#""worker.py", "--port", "{port}""#),
+            (r#""{codec.revision}""#, r#""{vocoder.revision}""#),
             (
                 "runtime = \"worker\"",
                 "runtime = \"worker\"\nfile = \"x.bin\"",
@@ -498,7 +584,7 @@ mod tests {
         }
         let native = VALID.replace(
             "file = \"ggml-tiny.bin\"",
-            "file = \"ggml-tiny.bin\"\ncommand = [\"{port}\"]",
+            "file = \"ggml-tiny.bin\"\ncommand = [\"x\"]",
         );
         let err = Manifest::parse(&native).unwrap_err().to_string();
         assert!(err.contains("`backends.command`"), "{err}");
@@ -581,5 +667,20 @@ mod tests {
         let conformer = registry.get("conformer").unwrap();
         assert_eq!(conformer.backend_here().is_some(), here);
         assert_eq!(conformer.unavailable_here().is_none(), here);
+    }
+
+    #[test]
+    fn rejects_a_requirement_that_is_not_pinned_or_named() {
+        for (from, to) in [
+            ("2bfc9ae6e89079a5cc7ed2a68436010d91a3d289", "main"),
+            ("owner/codec", "../codec"),
+            ("name = \"codec\"", "name = \"Codec!\""),
+            ("license = \"CC-BY-4.0\"", "license = \"\""),
+        ] {
+            let text = WORKER.replace(from, to);
+            assert_ne!(text, WORKER);
+            let err = Manifest::parse(&text).unwrap_err().to_string();
+            assert!(err.contains("`requires."), "{to}: {err}");
+        }
     }
 }

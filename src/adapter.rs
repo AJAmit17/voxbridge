@@ -3,8 +3,8 @@
 
 use std::time::Duration;
 
-use anyhow::{Context, bail};
-use serde::Serialize;
+use anyhow::{Context, anyhow};
+use serde::{Deserialize, Serialize};
 
 /// A worker that sends nothing for this long is treated as hung.
 const READ_TIMEOUT: Duration = Duration::from_secs(30);
@@ -12,9 +12,19 @@ const READ_TIMEOUT: Duration = Duration::from_secs(30);
 /// Error body bytes kept for the log.
 const ERROR_BODY_KEPT: usize = 1024;
 
+/// What a worker may say, as `error.code` of a 400, to refuse input as the client's mistake,
+/// and the fixed message the client gets for each. Anything else a worker says stays in the
+/// log. `python/workers/protocol.py` keeps the same codes.
+const REJECTIONS: [(&str, &str); 2] = [
+    ("invalid_input", "the model could not read `input`"),
+    ("input_too_long", "`input` is too long for this model"),
+];
+
 #[derive(Clone)]
 pub struct WorkerAdapter {
     base_url: String,
+    /// Sent as a bearer token on every request: a worker's launch secret, or a remote API key.
+    key: String,
     client: reqwest::Client,
 }
 
@@ -28,8 +38,16 @@ pub struct Speech<'a> {
     pub language: Option<&'a str>,
 }
 
+#[derive(Debug)]
+pub enum SpeechError {
+    /// The worker refused the input as the client's mistake; the message is from [`REJECTIONS`].
+    Rejected(&'static str),
+    /// Anything else. The error is for the server log.
+    Failed(anyhow::Error),
+}
+
 impl WorkerAdapter {
-    pub fn new(base_url: impl Into<String>) -> Self {
+    pub fn new(base_url: impl Into<String>, key: impl Into<String>) -> Self {
         let client = reqwest::Client::builder()
             // A system or environment proxy must not see loopback traffic.
             .no_proxy()
@@ -39,14 +57,20 @@ impl WorkerAdapter {
             .expect("a client without TLS or proxies always builds");
         Self {
             base_url: base_url.into(),
+            key: key.into(),
             client,
         }
+    }
+
+    pub fn base_url(&self) -> &str {
+        &self.base_url
     }
 
     /// Whether `GET /health` answers 200.
     pub async fn healthy(&self) -> bool {
         self.client
             .get(format!("{}/health", self.base_url))
+            .bearer_auth(&self.key)
             .timeout(Duration::from_secs(2))
             .send()
             .await
@@ -55,7 +79,7 @@ impl WorkerAdapter {
 
     /// Start synthesis. The body streams OpenAI's `pcm`: 24 kHz, 16-bit, mono, little-endian.
     /// Dropping the response closes the connection, which tells the worker to stop.
-    pub async fn speech(&self, speech: &Speech<'_>) -> anyhow::Result<reqwest::Response> {
+    pub async fn speech(&self, speech: &Speech<'_>) -> Result<reqwest::Response, SpeechError> {
         #[derive(Serialize)]
         struct Body<'a> {
             #[serde(flatten)]
@@ -65,19 +89,55 @@ impl WorkerAdapter {
         let response = self
             .client
             .post(format!("{}/v1/audio/speech", self.base_url))
+            .bearer_auth(&self.key)
             .json(&Body {
                 speech,
                 response_format: "pcm",
             })
             .send()
             .await
-            .with_context(|| format!("sending a speech request to {}", self.base_url))?;
+            .with_context(|| format!("sending a speech request to {}", self.base_url))
+            .map_err(SpeechError::Failed)?;
         let status = response.status();
-        if !status.is_success() {
-            let body = response.bytes().await.unwrap_or_default();
-            let kept = String::from_utf8_lossy(&body[..body.len().min(ERROR_BODY_KEPT)]);
-            bail!("worker at {} answered {status}: {kept:?}", self.base_url);
+        if status.is_success() {
+            return Ok(response);
         }
-        Ok(response)
+        let body = response.bytes().await.unwrap_or_default();
+        if status == reqwest::StatusCode::BAD_REQUEST
+            && let Some(message) = rejection(&body)
+        {
+            return Err(SpeechError::Rejected(message));
+        }
+        let kept = String::from_utf8_lossy(&body[..body.len().min(ERROR_BODY_KEPT)]);
+        Err(SpeechError::Failed(anyhow!(
+            "worker at {} answered {status}: {kept:?}",
+            self.base_url
+        )))
+    }
+}
+
+/// The fixed message for the rejection code in a worker's error body, if it gave a known one.
+fn rejection(body: &[u8]) -> Option<&'static str> {
+    #[derive(Deserialize)]
+    struct Body {
+        error: Error,
+    }
+    #[derive(Deserialize)]
+    struct Error {
+        code: Option<String>,
+    }
+    let code = serde_json::from_slice::<Body>(body).ok()?.error.code?;
+    REJECTIONS
+        .iter()
+        .find(|(known, _)| *known == code)
+        .map(|(_, message)| *message)
+}
+
+impl std::fmt::Display for SpeechError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Rejected(message) => write!(f, "{message}"),
+            Self::Failed(e) => write!(f, "{e:#}"),
+        }
     }
 }

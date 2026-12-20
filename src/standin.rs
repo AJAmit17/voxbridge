@@ -15,7 +15,7 @@ pub struct Standins {
 
 impl Standins {
     /// Text-to-speech models `(id, footprint_mb, extra stand-in arguments)`, each with the
-    /// voices `Tone` and `fail` (the stand-in answers `fail` with an error).
+    /// voices `Tone`, `fail` and `reject` (the stand-in answers the last two with errors).
     pub fn new(name: &str, models: &[(&str, u64, &[&str])]) -> (Self, Registry) {
         let dir = std::env::temp_dir().join(format!("voxbridge-{name}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
@@ -30,8 +30,6 @@ impl Standins {
             let mut command = vec![
                 "python3".to_owned(),
                 SCRIPT.to_owned(),
-                "--port".to_owned(),
-                "{port}".to_owned(),
                 "--pid-file".to_owned(),
                 pids.display().to_string(),
             ];
@@ -44,7 +42,7 @@ impl Standins {
                 class = "default"
                 tasks = ["tts"]
                 languages = ["en"]
-                voices = ["Tone", "fail"]
+                voices = ["Tone", "fail", "reject"]
                 license = {{ code = "MIT", weights = "MIT", gated = false }}
 
                 [[backends]]
@@ -81,6 +79,15 @@ pub fn pids(file: &Path) -> Vec<[u32; 2]> {
             [ids.next().unwrap(), ids.next().unwrap()]
         })
         .collect()
+}
+
+/// The events file the stand-in keeps beside `pid_file`.
+pub fn events_file(pid_file: &Path) -> PathBuf {
+    PathBuf::from(format!("{}.events", pid_file.display()))
+}
+
+pub fn events(pid_file: &Path) -> String {
+    std::fs::read_to_string(events_file(pid_file)).unwrap_or_default()
 }
 
 /// True if `pid` exists, as a live process or an unreaped one.

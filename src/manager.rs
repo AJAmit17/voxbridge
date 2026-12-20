@@ -27,8 +27,9 @@ const CONCURRENT_TRANSCRIPTIONS: usize = 2;
 /// the first.
 const CONCURRENT_SYNTHESES: usize = 1;
 
-/// The longest a request waits for its turn before it is told to try again.
-const TURN_WAIT: Duration = Duration::from_secs(120);
+/// The longest a request waits for its model to start and then for its turn, together, before
+/// it is told to try again. A start carries on without it.
+const WAIT: Duration = Duration::from_secs(if cfg!(test) { 3 } else { 120 });
 
 /// How long a worker has to load its model and answer its health check. Generous, because a
 /// worker downloads its weights on first use.
@@ -71,8 +72,10 @@ impl Resident for Loaded {
 /// Why a model could not be used.
 #[derive(Debug)]
 pub enum UseError {
-    /// Every turn stayed taken for [`TURN_WAIT`].
+    /// Every turn stayed taken until [`WAIT`] ran out.
     Busy,
+    /// The model was still starting when [`WAIT`] ran out. The start goes on.
+    Starting,
     Start(StartError),
 }
 
@@ -159,66 +162,67 @@ impl ModelManager {
         let backend = manifest
             .backend_here()
             .expect("turns exist only with a backend");
-        let turn = tokio::time::timeout(TURN_WAIT, turns.clone().acquire_owned())
-            .await
-            .map_err(|_| UseError::Busy)?
-            .expect("semaphores are never closed");
+        let deadline = tokio::time::Instant::now() + WAIT;
 
         let (repository, revision, id) = (
             manifest.repository.clone(),
             manifest.revision.clone(),
             id.to_owned(),
         );
-        let lease = match backend.runtime {
-            Runtime::WhisperCpp => {
-                let file = backend
-                    .file
-                    .clone()
-                    .expect("validated: whisper.cpp has a file");
-                self.residents
-                    .acquire(&id, move || async move {
-                        let path = weights::fetch(&repository, &revision, &file).await?;
-                        let model = tokio::task::spawn_blocking(move || {
-                            Whisper::new(&path.to_string_lossy())
-                                .with_context(|| format!("loading {}", path.display()))
-                        })
-                        .await??;
-                        Ok(Loaded::SpeechToText(Arc::new(model)))
-                    })
-                    .await
-            }
-            Runtime::OnnxRuntime => {
-                let files = backend.files.clone();
-                self.residents
-                    .acquire(&id, move || async move {
-                        let dir = weights::fetch_all(&repository, &revision, &files).await?;
-                        let model = tokio::task::spawn_blocking(move || IndicConformer::new(&dir))
+        let lease = async {
+            match backend.runtime {
+                Runtime::WhisperCpp => {
+                    let file = backend
+                        .file
+                        .clone()
+                        .expect("validated: whisper.cpp has a file");
+                    self.residents
+                        .acquire(&id, move || async move {
+                            let path = weights::fetch(&repository, &revision, &file).await?;
+                            let model = tokio::task::spawn_blocking(move || {
+                                Whisper::new(&path.to_string_lossy())
+                                    .with_context(|| format!("loading {}", path.display()))
+                            })
                             .await??;
-                        Ok(Loaded::SpeechToText(Arc::new(model)))
-                    })
-                    .await
+                            Ok(Loaded::SpeechToText(Arc::new(model)))
+                        })
+                        .await
+                }
+                Runtime::OnnxRuntime => {
+                    let files = backend.files.clone();
+                    self.residents
+                        .acquire(&id, move || async move {
+                            let dir = weights::fetch_all(&repository, &revision, &files).await?;
+                            let model =
+                                tokio::task::spawn_blocking(move || IndicConformer::new(&dir))
+                                    .await??;
+                            Ok(Loaded::SpeechToText(Arc::new(model)))
+                        })
+                        .await
+                }
+                Runtime::Worker => {
+                    let command =
+                        manifest.worker_command(backend.command.as_deref().unwrap_or_default());
+                    let dir = self.worker_dir.clone();
+                    let model = id.clone();
+                    self.residents
+                        .acquire(&id, move || async move {
+                            let worker =
+                                Worker::start(&model, &command, &dir, WORKER_STARTUP).await?;
+                            Ok(Loaded::Worker(Arc::new(worker)))
+                        })
+                        .await
+                }
             }
-            Runtime::Worker => {
-                let command: Vec<String> = backend
-                    .command
-                    .iter()
-                    .flatten()
-                    .map(|a| {
-                        a.replace("{repository}", &repository)
-                            .replace("{revision}", &revision)
-                    })
-                    .collect();
-                let dir = self.worker_dir.clone();
-                let model = id.clone();
-                self.residents
-                    .acquire(&id, move || async move {
-                        let worker = Worker::start(&model, &command, &dir, WORKER_STARTUP).await?;
-                        Ok(Loaded::Worker(Arc::new(worker)))
-                    })
-                    .await
-            }
-        }
-        .map_err(UseError::Start)?;
+        };
+        let lease = tokio::time::timeout_at(deadline, lease)
+            .await
+            .map_err(|_| UseError::Starting)?
+            .map_err(UseError::Start)?;
+        let turn = tokio::time::timeout_at(deadline, turns.clone().acquire_owned())
+            .await
+            .map_err(|_| UseError::Busy)?
+            .expect("semaphores are never closed");
         Ok(InUse {
             _turn: turn,
             _lease: lease,
@@ -317,13 +321,60 @@ mod tests {
         let [pid, child] = standins.pids("a")[0];
         // SAFETY: `kill` has no memory-safety preconditions.
         unsafe { libc::kill(pid as libc::pid_t, libc::SIGKILL) };
-        assert!(gone(&[pid]) || !models.is_loaded("a"));
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        while models.is_loaded("a") {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the crash was not noticed"
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        // Noticing it reaped nothing: the leader's id stays reserved for ending its group.
+        assert!(
+            process_exists(pid),
+            "the crashed worker {pid} was reaped early"
+        );
 
         let (worker, _in_use) = models.text_to_speech("a").await.unwrap();
         assert!(worker.healthy().await);
         assert_eq!(standins.pids("a").len(), 2);
         // The crashed worker's child is in its process group and is ended with it.
         assert!(gone(&[pid, child]), "{pid} or {child} outlived the crash");
+        models.shutdown().await;
+    }
+
+    /// A request waits a bounded time for a cold start, and so does one for another model
+    /// queued behind it; both starts carry on without them.
+    #[tokio::test]
+    async fn a_slow_start_answers_still_starting_and_carries_on() {
+        let (standins, registry) =
+            Standins::new("cold", &[("a", 10, &["--slow-start", "5"]), ("b", 10, &[])]);
+        let models = manager(&standins, registry, 100);
+        let asked = std::time::Instant::now();
+        let (a, b) = futures_util::future::join(models.text_to_speech("a"), async {
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            models.text_to_speech("b").await
+        })
+        .await;
+        assert!(matches!(a, Err(UseError::Starting)), "{:?}", a.err());
+        assert!(matches!(b, Err(UseError::Starting)), "{:?}", b.err());
+        assert!(
+            asked.elapsed() < WAIT + Duration::from_secs(1),
+            "{:?}",
+            asked.elapsed()
+        );
+
+        let deadline = std::time::Instant::now() + Duration::from_secs(20);
+        while !(models.is_loaded("a") && models.is_loaded("b")) {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the starts did not carry on"
+            );
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        drop(models.text_to_speech("a").await.unwrap());
+        assert_eq!(standins.pids("a").len(), 1);
+        assert_eq!(standins.pids("b").len(), 1);
         models.shutdown().await;
     }
 

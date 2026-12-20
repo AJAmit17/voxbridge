@@ -20,6 +20,7 @@ import io
 import json
 import math
 import os
+import secrets
 import signal
 import socket
 import subprocess
@@ -372,32 +373,42 @@ def test_worker_exits_when_the_core_dies(model: str) -> None:
     """However the core ends, even by SIGKILL, the worker's pipes to it close; it must exit."""
     m = manifest(model)
     backend = next(b for b in m["backends"] if b["runtime"] == "worker")
-    port = free_port()
-    command = [
-        arg.replace("{port}", str(port))
-        .replace("{repository}", m["repository"])
-        .replace("{revision}", m["revision"])
-        for arg in backend["command"]
-    ]
+    fields = {"repository": m["repository"], "revision": m["revision"]}
+    for r in m.get("requires", []):
+        fields |= {
+            f"{r['name']}.repository": r["repository"],
+            f"{r['name']}.revision": r["revision"],
+        }
+    command = []
+    for arg in backend["command"]:
+        for name, value in fields.items():
+            arg = arg.replace("{" + name + "}", value)
+        command.append(arg)
     worker = subprocess.Popen(
         command,
         cwd=REPO,
         stdin=subprocess.PIPE,
         stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
+        stderr=subprocess.DEVNULL,
         start_new_session=True,
     )
     try:
-        deadline = time.monotonic() + 300
-        while True:
-            assert worker.poll() is None, "worker exited while starting"
-            try:
-                get_json(f"http://127.0.0.1:{port}/health")
-                break
-            except (urllib.error.URLError, ConnectionError):
-                assert time.monotonic() < deadline, "worker never became healthy"
-                time.sleep(0.2)
-        for pipe in (worker.stdin, worker.stdout, worker.stderr):
+        # The launch protocol: a secret in, then the port out once the model is loaded.
+        secret = secrets.token_hex(32)
+        worker.stdin.write(f"{secret}\n".encode())
+        worker.stdin.flush()
+        line = b""
+        while not line.startswith(b"voxbridge-worker-port "):
+            line = worker.stdout.readline()
+            assert line, "worker exited while starting"
+        port = int(line.split()[1])
+        health = urllib.request.Request(
+            f"http://127.0.0.1:{port}/health",
+            headers={"Authorization": f"Bearer {secret}"},
+        )
+        with urllib.request.urlopen(health, timeout=5) as response:
+            assert response.status == 200
+        for pipe in (worker.stdin, worker.stdout):
             pipe.close()
         worker.wait(timeout=10)
         # Its whole process group, including what `uv run` started, is gone too.
@@ -433,9 +444,13 @@ def test_models_lists_every_manifest(server: str) -> None:
             "class",
             "limits",
             "voices",
+            "requires",
             "backends",
             "max_audio_seconds",
             "available",
             "unavailable_reason",
             "loaded",
         }
+    # Weights a model needs from other repositories are listed with their own license.
+    maya = next(m for m in listed if m["id"] == TTS_MODEL)
+    assert maya["requires"] == manifest(TTS_MODEL)["requires"]

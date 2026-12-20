@@ -27,6 +27,9 @@ const MAX_UPLOAD_BYTES: usize = 25 * 1024 * 1024;
 /// OpenAI's own limit on the text of one speech request, in characters.
 const MAX_SPEECH_CHARS: usize = 4096;
 
+/// Seconds a client told to try again should wait.
+const RETRY_AFTER_S: u64 = 10;
+
 pub fn router(models: Arc<ModelManager>) -> Router {
     Router::new()
         .route("/health", get(|| async { Json(json!({"status": "ok"})) }))
@@ -53,6 +56,8 @@ async fn list_models(State(models): State<Arc<ModelManager>>) -> Json<Value> {
                 "class": m.class,
                 "limits": m.limits,
                 "voices": m.voices,
+                // Weights from other repositories the model needs, each under its own license.
+                "requires": m.requires,
                 "backends": m.backends.iter().map(|b| json!({
                     "platform": b.platform,
                     "runtime": b.runtime,
@@ -101,6 +106,7 @@ fn find_model<'a>(models: &'a ModelManager, id: &str) -> Result<&'a Manifest, Ap
         message: format!("model `{id}` does not exist"),
         param: Some("model"),
         code: Some("model_not_found"),
+        retry_after: false,
     })
 }
 
@@ -387,6 +393,8 @@ struct ApiError {
     message: String,
     param: Option<&'static str>,
     code: Option<&'static str>,
+    /// Sent as `Retry-After`, for a condition that passes.
+    retry_after: bool,
 }
 
 impl ApiError {
@@ -396,15 +404,22 @@ impl ApiError {
             message: message.into(),
             param: Some(param),
             code: None,
+            retry_after: false,
         }
     }
 
-    /// A model that cannot be used now: 503 when it is busy or there is no memory for it,
-    /// otherwise an internal error.
+    /// A model that cannot be used now: 503 when it is busy, still starting, or there is no
+    /// memory for it, otherwise an internal error.
     fn unavailable(error: UseError) -> Self {
-        let message = match error {
-            UseError::Busy => "the model is busy; try again shortly".to_owned(),
-            UseError::Start(e @ (StartError::NoRoom { .. } | StartError::Closed)) => e.to_string(),
+        let (message, retry_after) = match error {
+            UseError::Busy => ("the model is busy; try again shortly".to_owned(), true),
+            UseError::Starting => (
+                "the model is still starting; try again shortly".to_owned(),
+                true,
+            ),
+            UseError::Start(e @ (StartError::NoRoom { .. } | StartError::Closed)) => {
+                (e.to_string(), false)
+            }
             UseError::Start(StartError::Failed(e)) => return Self::internal(e),
         };
         Self {
@@ -412,6 +427,7 @@ impl ApiError {
             message,
             param: None,
             code: None,
+            retry_after,
         }
     }
 
@@ -424,6 +440,7 @@ impl ApiError {
             message: "internal server error".to_owned(),
             param: None,
             code: None,
+            retry_after: false,
         }
     }
 }
@@ -435,6 +452,7 @@ impl From<MultipartError> for ApiError {
             message: error.body_text(),
             param: None,
             code: None,
+            retry_after: false,
         }
     }
 }
@@ -451,6 +469,7 @@ impl From<JsonRejection> for ApiError {
             message: error.body_text(),
             param: None,
             code: None,
+            retry_after: false,
         }
     }
 }
@@ -471,6 +490,7 @@ impl From<AudioError> for ApiError {
             message: error.to_string(),
             param: Some("file"),
             code: None,
+            retry_after: false,
         }
     }
 }
@@ -488,7 +508,13 @@ impl IntoResponse for ApiError {
             "param": self.param,
             "code": self.code,
         }});
-        (self.status, Json(body)).into_response()
+        let mut response = (self.status, Json(body)).into_response();
+        if self.retry_after {
+            response
+                .headers_mut()
+                .insert(header::RETRY_AFTER, RETRY_AFTER_S.into());
+        }
+        response
     }
 }
 

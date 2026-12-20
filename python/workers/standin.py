@@ -1,71 +1,77 @@
 """A stand-in worker for the core's tests: the worker protocol with no model, standard library only.
 
-Speech is one second of a 440 Hz tone, sent in ten chunks over about half a second.
+Speech is a 440 Hz tone in chunks of 0.1 s, one second of it unless told otherwise.
 
-    python3 workers/standin.py --port 8123 --pid-file /tmp/pids \
-        [--slow-start SECONDS] [--ignore-term] [--unhealthy]
+    python3 workers/standin.py --pid-file /tmp/pids [--slow-start SECONDS] [--ignore-term]
+        [--unhealthy] [--seconds SECONDS] [--chunk-delay SECONDS] [--gate FILE] [--die-after N]
+        [--ignore-core-exit]
 
-Each start appends "<own pid> <child pid>" to the pid file. Its child stands for the one
-`uv run` starts: a process in the worker's group that must not outlive it.
+The core gives it its secret on standard input (see protocol.py). Each start appends
+"<own pid> <child pid>" to the pid file. Its child stands for the one `uv run` starts: a process
+in the worker's group that must not outlive it. How each synthesis ended is appended to
+`<pid file>.events`: `finished`, or `stopped` when the reader went away.
+
+Voices: `fail` answers 500 with a message naming a path, `reject` answers 400 `invalid_input`
+with one; any other voice speaks.
 """
 
 import argparse
-import json
 import math
 import os
 import signal
 import struct
 import subprocess
-import sys
-import threading
 import time
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from http.server import ThreadingHTTPServer
+from pathlib import Path
+
+import protocol
 
 SAMPLE_RATE = 24_000
+CHUNK = SAMPLE_RATE // 10
 
 
-def exit_with_core(child: subprocess.Popen) -> None:
-    while sys.stdin.buffer.read(4096):
-        pass
-    child.kill()
-    os._exit(0)
+class Handler(protocol.Handler):
+    args: argparse.Namespace
 
+    def event(self, line: str) -> None:
+        with open(self.args.pid_file + ".events", "a") as f:
+            f.write(line + "\n")
 
-class Handler(BaseHTTPRequestHandler):
-    protocol_version = "HTTP/1.1"
-    healthy = True
+    def get(self, path: str) -> None:
+        status = 200 if path == "/health" and not self.args.unhealthy else 503
+        self.send_json(status, {"status": status})
 
-    def reply(self, status: int, body: bytes, content_type: str) -> None:
-        self.send_response(status)
-        self.send_header("Content-Type", content_type)
-        self.send_header("Content-Length", str(len(body)))
-        self.end_headers()
-        self.wfile.write(body)
-
-    def do_GET(self) -> None:
-        status = 200 if self.path == "/health" and self.healthy else 503
-        self.reply(status, json.dumps({"status": status}).encode(), "application/json")
-
-    def do_POST(self) -> None:
-        request = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+    def post(self, path: str, request: dict) -> None:
         if request.get("voice") == "fail":
-            self.reply(500, b"/secret/path exploded", "text/plain")
+            return self.error(500, "/secret/path exploded")
+        if request.get("voice") == "reject":
+            return self.error(400, "/secret/path unspeakable", code="invalid_input")
+        self.start_stream("audio/pcm")
+        chunks = round(self.args.seconds * 10)
+        try:
+            for c in range(chunks):
+                if c == self.args.die_after:
+                    os._exit(1)
+                samples = (
+                    int(
+                        16383
+                        * math.sin(2 * math.pi * 440 * (c * CHUNK + i) / SAMPLE_RATE)
+                    )
+                    for i in range(CHUNK)
+                )
+                self.write_chunk(struct.pack(f"<{CHUNK}h", *samples))
+                if c == 0 and self.args.gate:
+                    gate = Path(self.args.gate)
+                    deadline = time.monotonic() + 10
+                    while not gate.exists() and time.monotonic() < deadline:
+                        time.sleep(0.01)
+                time.sleep(self.args.chunk_delay)
+            self.end_stream()
+        except OSError:
+            self.event("stopped")
             return
-        self.send_response(200)
-        self.send_header("Content-Type", "audio/pcm")
-        self.send_header("Transfer-Encoding", "chunked")
-        self.end_headers()
-        n = SAMPLE_RATE // 10
-        for c in range(10):
-            samples = (
-                int(16383 * math.sin(2 * math.pi * 440 * (c * n + i) / SAMPLE_RATE))
-                for i in range(n)
-            )
-            data = struct.pack(f"<{n}h", *samples)
-            self.wfile.write(b"%x\r\n%b\r\n" % (len(data), data))
-            self.wfile.flush()
-            time.sleep(0.05)
-        self.wfile.write(b"0\r\n\r\n")
+        self.event("finished")
 
     def log_message(self, format: str, *args) -> None:
         pass
@@ -73,24 +79,38 @@ class Handler(BaseHTTPRequestHandler):
 
 def main() -> None:
     p = argparse.ArgumentParser()
-    p.add_argument("--port", type=int, required=True)
     p.add_argument("--pid-file", required=True)
     p.add_argument("--slow-start", type=float, default=0.0)
     p.add_argument("--ignore-term", action="store_true")
     p.add_argument("--unhealthy", action="store_true")
+    p.add_argument("--seconds", type=float, default=1.0)
+    p.add_argument("--chunk-delay", type=float, default=0.05)
+    p.add_argument(
+        "--gate", help="after the first chunk, wait (up to 10 s) for this file"
+    )
+    p.add_argument("--die-after", type=int, help="exit abruptly after this many chunks")
+    p.add_argument(
+        "--ignore-core-exit",
+        action="store_true",
+        help="keep running when standard input closes, as a hung worker would",
+    )
     args = p.parse_args()
 
+    secret = protocol.read_secret()
     if args.ignore_term:
         signal.signal(signal.SIGTERM, signal.SIG_IGN)
     # A child of its own, as `uv run` has: it must not outlive the worker either.
     child = subprocess.Popen(["sleep", "300"], stdin=subprocess.DEVNULL)
     with open(args.pid_file, "a") as f:
         f.write(f"{os.getpid()} {child.pid}\n")
-    threading.Thread(target=exit_with_core, args=(child,), daemon=True).start()
+    if not args.ignore_core_exit:
+        protocol.exit_with_core(before_exit=child.kill)
+    with open(args.pid_file + ".events", "a") as f:
+        f.write(f"started HF_HUB_DISABLE_XET={os.environ.get('HF_HUB_DISABLE_XET')}\n")
     print("standin starting", flush=True)
     time.sleep(args.slow_start)
-    Handler.healthy = not args.unhealthy
-    ThreadingHTTPServer(("127.0.0.1", args.port), Handler).serve_forever()
+    Handler.args = args
+    protocol.serve(ThreadingHTTPServer, Handler, secret)
 
 
 if __name__ == "__main__":
