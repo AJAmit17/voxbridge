@@ -9,11 +9,14 @@ use std::time::{Duration, Instant};
 
 use crate::INPUT_SAMPLE_RATE;
 
-/// Longest audio accepted: 30 minutes, about 115 MB of decoded samples.
-const MAX_SAMPLES: usize = 30 * 60 * INPUT_SAMPLE_RATE as usize;
+/// Longest audio accepted, in seconds: 30 minutes, about 115 MB of decoded samples.
+pub const MAX_AUDIO_SECONDS: u32 = 30 * 60;
+const MAX_SAMPLES: usize = MAX_AUDIO_SECONDS as usize * INPUT_SAMPLE_RATE as usize;
 
-/// Shortest audio accepted: 0.1 s. Less is a client mistake, not a transcription.
+/// Shortest audio accepted, in seconds. Less is a client mistake, not a transcription.
+pub const MIN_AUDIO_SECONDS: f64 = 0.1;
 const MIN_SAMPLES: usize = INPUT_SAMPLE_RATE as usize / 10;
+const _: () = assert!(MIN_SAMPLES == (MIN_AUDIO_SECONDS * INPUT_SAMPLE_RATE as f64) as usize);
 
 /// A decode that runs longer than this is ended. Decoding the largest upload takes a few
 /// seconds; a stalled or adversarial file must not hold a process open.

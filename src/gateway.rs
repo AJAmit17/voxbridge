@@ -144,6 +144,19 @@ pub fn guard(router: Router, access: Access) -> Router {
     ))
 }
 
+/// The limits every request is held to, whatever the model, as `GET /v1/audio/models` states
+/// them so clients need not copy them.
+fn server_limits() -> Value {
+    json!({
+        "max_upload_bytes": MAX_UPLOAD_BYTES,
+        "min_audio_seconds": audio::MIN_AUDIO_SECONDS,
+        "max_audio_seconds": audio::MAX_AUDIO_SECONDS,
+        "max_speech_input_chars": MAX_SPEECH_CHARS,
+        "max_speech_body_bytes": MAX_SPEECH_BODY_BYTES,
+        "max_instructions_chars": MAX_INSTRUCTIONS_CHARS,
+    })
+}
+
 async fn list_models(State(models): State<Arc<ModelManager>>) -> Json<Value> {
     let data: Vec<Value> = models
         .registry()
@@ -152,6 +165,9 @@ async fn list_models(State(models): State<Arc<ModelManager>>) -> Json<Value> {
             json!({
                 "id": m.id,
                 "object": "model",
+                // The weights served, pinned: what a measurement of this model measured.
+                "repository": m.repository,
+                "revision": m.revision,
                 "tasks": m.tasks,
                 "languages": m.languages,
                 "capabilities": m.capabilities,
@@ -165,8 +181,14 @@ async fn list_models(State(models): State<Arc<ModelManager>>) -> Json<Value> {
                     "platform": b.platform,
                     "runtime": b.runtime,
                     "quantization": b.quantization,
+                    // Footprint and speed from a run on that platform; null until measured.
+                    "measured": b.measured,
                 })).collect::<Vec<_>>(),
-                "max_audio_seconds": m.max_audio_seconds,
+                // Whether a transcription must name `language`.
+                "requires_language": m.requires_language(),
+                // The longest audio taken, the server's cap included; null for a model that
+                // takes no audio.
+                "max_audio_seconds": m.effective_max_audio_seconds(),
                 // Whether this server serves the model, and if not, why.
                 "available": m.backend_here().is_some(),
                 "unavailable_reason": m.unavailable_here(),
@@ -174,7 +196,7 @@ async fn list_models(State(models): State<Arc<ModelManager>>) -> Json<Value> {
             })
         })
         .collect();
-    Json(json!({"object": "list", "data": data}))
+    Json(json!({"object": "list", "data": data, "server_limits": server_limits()}))
 }
 
 #[derive(Deserialize)]
@@ -669,7 +691,7 @@ async fn transcribe(
             format!("model `{model_id}` does not list language `{language}`"),
         ));
     }
-    if language.is_none() && !manifest.capabilities.contains_key("language_detection") {
+    if language.is_none() && manifest.requires_language() {
         return Err(ApiError::invalid(
             "language",
             format!("model `{model_id}` does not detect the language; send `language`"),
@@ -1505,6 +1527,35 @@ mod tests {
             .unwrap();
         assert_eq!(allowed.status(), StatusCode::OK);
         assert!(!allowed.bytes().await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn the_listing_states_pins_measurements_needs_and_server_limits() {
+        let (_standins, models, base) = server("gateway-listing", &[("tone", 10, &[])]).await;
+        let listing: Value = reqwest::get(format!("{base}/v1/audio/models"))
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let tone = &listing["data"][0];
+        assert_eq!(tone["repository"], "test/standin");
+        assert_eq!(tone["revision"], "0".repeat(40));
+        assert_eq!(tone["backends"][0]["measured"]["footprint_mb"], 10.0);
+        assert_eq!(tone["requires_language"], false);
+        assert_eq!(tone["max_audio_seconds"], Value::Null);
+        assert_eq!(
+            listing["server_limits"],
+            json!({
+                "max_upload_bytes": 25 * 1024 * 1024,
+                "min_audio_seconds": 0.1,
+                "max_audio_seconds": 1800,
+                "max_speech_input_chars": 4096,
+                "max_speech_body_bytes": 65536,
+                "max_instructions_chars": 1000,
+            })
+        );
+        models.shutdown().await;
     }
 
     #[test]

@@ -694,10 +694,55 @@ def test_models_lists_every_manifest(server: str) -> None:
             "available",
             "unavailable_reason",
             "loaded",
+            "repository",
+            "revision",
+            "requires_language",
         }
     # Weights a model needs from other repositories are listed with their own license.
     maya = next(m for m in listed if m["id"] == TTS_MODEL)
     assert maya["requires"] == manifest(TTS_MODEL)["requires"]
+
+
+def test_models_state_pins_measurements_and_what_a_request_needs(server: str) -> None:
+    """What a client would otherwise read from manifest files: the pinned weights, each
+    backend's measured numbers, whether `language` is required, the longest audio taken."""
+    for model in get_json(f"{server}/v1/audio/models")["data"]:
+        m = manifest(model["id"])
+        assert (model["repository"], model["revision"]) == (
+            m["repository"],
+            m["revision"],
+        )
+        assert [b["measured"] for b in model["backends"]] == [
+            b.get("measured") for b in m["backends"]
+        ]
+        stt = "stt" in m["tasks"]
+        detects = "language_detection" in m.get("capabilities", {})
+        assert model["requires_language"] == (stt and not detects)
+        if stt:
+            assert model["max_audio_seconds"] == min(
+                m.get("max_audio_seconds", 1800), 1800
+            )
+        else:
+            assert model["max_audio_seconds"] is None
+
+
+def test_models_state_the_server_limits(client: openai.OpenAI, server: str) -> None:
+    limits = get_json(f"{server}/v1/audio/models")["server_limits"]
+    assert limits == {
+        "max_upload_bytes": 25 * 1024 * 1024,
+        "min_audio_seconds": 0.1,
+        "max_audio_seconds": 1800,
+        "max_speech_input_chars": 4096,
+        "max_speech_body_bytes": 64 * 1024,
+        "max_instructions_chars": 1000,
+    }
+    # Each is the one the server holds requests to.
+    with pytest.raises(openai.BadRequestError, match="4096"):
+        client.audio.speech.create(
+            model=TTS_MODEL,
+            voice=manifest(TTS_MODEL)["voices"][0],
+            input="x" * (limits["max_speech_input_chars"] + 1),
+        )
 
 
 # Live sessions: WS /v1/realtime, through the official client's realtime support, which speaks the

@@ -742,7 +742,7 @@ impl Config {
                     format!("model `{id}` does not list language `{language}`"),
                 ));
             }
-            None if !manifest.capabilities.contains_key("language_detection") => {
+            None if manifest.requires_language() => {
                 if require_language {
                     return Err(Refusal::invalid(
                         LANGUAGE,
