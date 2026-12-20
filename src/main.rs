@@ -44,6 +44,15 @@ async fn main() -> anyhow::Result<()> {
         memory_budget_mb,
         experimental,
     } = Cli::parse().command;
+    if std::process::id() == 1 {
+        // A worker's own children outlive it briefly as it ends, and are then the server's to
+        // reap. It does not reap them: they stay as zombies, and each unload waits out its full
+        // grace period for them.
+        eprintln!(
+            "warning: running as process 1; run under an init process (`docker run --init`, \
+             or tini) so worker processes left behind are reaped"
+        );
+    }
     let models = std::fs::canonicalize(&models)
         .with_context(|| format!("models directory {}", models.display()))?;
     let mut registry = Registry::load(&models)?;
