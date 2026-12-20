@@ -59,7 +59,7 @@ impl Worker {
         dir: &Path,
         timeout: Duration,
     ) -> anyhow::Result<Self> {
-        let secret = new_secret().context("reading random bytes for a worker's secret")?;
+        let secret = random_hex(32).context("reading random bytes for a worker's secret")?;
         let (program, args) = command.split_first().context("empty worker command")?;
         let mut command = Command::new(program);
         command
@@ -279,9 +279,9 @@ fn group_exists(group: libc::pid_t) -> bool {
     unsafe { libc::killpg(group, 0) == 0 }
 }
 
-/// 32 random bytes from the system, as hex.
-fn new_secret() -> std::io::Result<String> {
-    let mut bytes = [0_u8; 32];
+/// `n` random bytes from the system, as hex.
+pub(crate) fn random_hex(n: usize) -> std::io::Result<String> {
+    let mut bytes = vec![0_u8; n];
     std::fs::File::open("/dev/urandom")?.read_exact(&mut bytes)?;
     Ok(bytes.iter().map(|b| format!("{b:02x}")).collect())
 }
