@@ -300,12 +300,15 @@ def test_audio_over_the_models_limit_is_transcribed_in_pieces(
         clip = w.readframes(w.getnframes())
     # The clip again and again with a second of silence after each.
     pcm = (clip + b"\0\0" * 16_000) * copies
-    result = client.audio.transcriptions.create(
+    raw = client.audio.transcriptions.with_raw_response.create(
         model=model,
         file=("long.wav", wav_16k_mono(pcm=pcm)),
         response_format="verbose_json",
         language=language,
     )
+    # Cutting it needs a voice activity detector, loaded for this request: loading, not work.
+    assert int(raw.headers["voxbridge-load-ms"]) >= 1
+    result = raw.parse()
     assert result.duration == pytest.approx(len(pcm) / 32_000, abs=0.1)
     assert result.duration > manifest(model)["max_audio_seconds"]
     with path.open("rb") as f:

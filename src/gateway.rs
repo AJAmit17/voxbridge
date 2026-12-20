@@ -4,7 +4,7 @@ use std::net::{IpAddr, SocketAddr};
 use std::process::Stdio;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, anyhow, bail};
 use axum::body::{Body, BodyDataStream, Bytes, HttpBody};
@@ -65,7 +65,8 @@ const DRAIN_TIME: Duration = Duration::from_secs(if cfg!(test) { 2 } else { 10 }
 const DRAIN_BYTES: usize = 4 * MAX_UPLOAD_BYTES;
 
 /// Response header: milliseconds the request waited for its model to be loaded, 0 when it was
-/// in memory already. On every transcription and speech response that has a model.
+/// in memory already. On every transcription and speech response that has a model. A
+/// transcription cut into pieces adds the loading of its voice activity detector.
 const LOAD_MS: &str = "voxbridge-load-ms";
 
 /// Response headers on `pcm` speech: samples a second and channels. OpenAI's `pcm` carries no
@@ -1267,7 +1268,7 @@ async fn transcribe(
         .speech_to_text(&model_id)
         .await
         .map_err(ApiError::unavailable)?;
-    let loading = in_use.loading();
+    let mut loading = in_use.loading();
     // The hold on the model goes into each piece of blocking work, so that it outlives the work
     // even when the client leaves first.
     let decoding = flag.clone();
@@ -1278,8 +1279,13 @@ async fn transcribe(
     .await
     .map_err(ApiError::internal)??;
     let duration = samples.len() as f64 / f64::from(crate::INPUT_SAMPLE_RATE);
+    // Audio over the model's limit also waits for a voice activity detector of its own, which is
+    // loaded for each such request: that wait is loading too, not transcribing.
     let detector = if segment::needs_splitting(max_samples, samples.len()) {
-        Some(models.detector().await.map_err(ApiError::internal)?)
+        let started = Instant::now();
+        let detector = models.detector().await.map_err(ApiError::internal)?;
+        loading += started.elapsed();
+        Some(detector)
     } else {
         None
     };
