@@ -45,7 +45,7 @@ fi
 git ls-files -z --cached --others --exclude-standard \
     | COPYFILE_DISABLE=1 tar --null --files-from - --create --file - \
     | docker run "$@" voxbridge-dev sh -euc '
-        mkdir -p /work && tar --extract --warning=no-unknown-keyword --file - --directory /work && cd /work
+        mkdir -p /work && tar --extract --touch --warning=no-unknown-keyword --file - --directory /work && cd /work
         cargo fmt --check
         cargo clippy --all-targets -- -D warnings
         cargo test
