@@ -1,6 +1,6 @@
 "use client";
 
-import { formatSeconds } from "@/lib/constraints";
+import { formatSeconds, takesLongAudio } from "@/lib/constraints";
 import { formatMs, formatRtf } from "@/lib/format";
 import { languageName, nativeLanguageName, TASK_NAMES, type Model, type ServerLimits } from "@/lib/models";
 import { useModels } from "@/lib/use-models";
@@ -59,7 +59,11 @@ export function measuredText(m: NonNullable<Model["backends"][number]["measured"
 function longestAudio(model: Model, limits: ServerLimits): string {
   const max = model.max_audio_seconds;
   if (!model.tasks.includes("stt") || max === null) return "—";
-  return max >= limits.max_audio_seconds ? `${formatSeconds(max)} (the server's cap)` : formatSeconds(max);
+  const cap = `${formatSeconds(limits.max_audio_seconds)} (the server's cap)`;
+  if (takesLongAudio(model) && max < limits.max_audio_seconds) {
+    return `${cap}, cut by the server into pieces of up to ${formatSeconds(max)}`;
+  }
+  return max >= limits.max_audio_seconds ? cap : formatSeconds(max);
 }
 
 function Sheet({ model, allCapabilities, limits }: { model: Model; allCapabilities: string[]; limits: ServerLimits }) {

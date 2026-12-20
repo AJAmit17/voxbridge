@@ -56,11 +56,25 @@ export function transcriptionProblems(
     const d = clip.durationS;
     if (d !== null) {
       if (d < limits.min_audio_seconds) problems.push(`The clip is shorter than ${limits.min_audio_seconds} seconds.`);
-      const max = Math.min(model.max_audio_seconds ?? limits.max_audio_seconds, limits.max_audio_seconds);
+      const max = longestUpload(model, limits);
       if (d > max) problems.push(`Takes at most ${formatSeconds(max)}; this clip is ${formatSeconds(d)}.`);
     }
   }
   return problems;
+}
+
+/** Whether the server cuts audio longer than `model` takes at once, and transcribes the pieces. */
+export function takesLongAudio(model: Model): boolean {
+  return "long_audio" in model.capabilities;
+}
+
+/**
+ * The longest clip `model` is sent: its own `max_audio_seconds` (the longest it takes at once),
+ * unless the server cuts longer audio for it, and never more than the server's cap.
+ */
+export function longestUpload(model: Model, limits: ServerLimits = DEFAULT_LIMITS): number {
+  const own = takesLongAudio(model) ? null : model.max_audio_seconds;
+  return Math.min(own ?? limits.max_audio_seconds, limits.max_audio_seconds);
 }
 
 /** Reasons `model` would refuse to speak `text` with `voice` in `language`, delivered as `instructions`. */

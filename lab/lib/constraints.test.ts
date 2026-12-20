@@ -54,6 +54,12 @@ describe("transcriptionProblems", () => {
     expect(transcriptionProblems(m, null, clip(null))).toEqual([]);
   });
 
+  it("leaves longer audio to the server when it cuts audio for the model", () => {
+    const m = model({ max_audio_seconds: 30, capabilities: { language_detection: "native", long_audio: "runtime" } });
+    expect(transcriptionProblems(m, null, clip(600))).toEqual([]);
+    expect(transcriptionProblems(m, null, clip(1801))).toEqual(["Takes at most 30 min; this clip is 30 min 1 s."]);
+  });
+
   it("applies the server-wide limits to every model", () => {
     expect(transcriptionProblems(model({}), null, clip(0.05))).toEqual(["The clip is shorter than 0.1 seconds."]);
     expect(transcriptionProblems(model({}), null, clip(1801))).toEqual(["Takes at most 30 min; this clip is 30 min 1 s."]);
